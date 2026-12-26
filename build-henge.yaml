@@ -1,0 +1,46 @@
+workflows:
+  build-henge-ipa:
+    name: Build Henge IPA
+    instance_type: mac_mini_m2
+    max_build_duration: 60
+    environment:
+      xcode: latest
+    scripts:
+      - name: Say the tools
+        script: |
+          set -euxo pipefail
+          xcode-select -p
+          xcodebuild -version
+          xcodebuild -showsdks | grep -E 'iphonesimulator|iphoneos' || true
+
+      - name: Check for duplicate definitions
+        script: |
+          python3 tools/check_merge_duplicates.py
+
+      - name: Install build tools
+        script: |
+          set -euxo pipefail
+          brew install xcodegen meson ninja pkg-config
+          if ! command -v rustup >/dev/null 2>&1; then
+            curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y
+          fi
+          echo 'PATH="$HOME/.cargo/bin:$PATH"' >> $CM_ENV
+          export PATH="$HOME/.cargo/bin:$PATH"
+          rustup target add aarch64-apple-ios
+
+      - name: Build the iOS dependencies
+        script: |
+          set -euxo pipefail
+          bash ios/scripts/fetch_deps.sh
+
+      - name: Package Henge.ipa & Henge.tipa
+        script: |
+          set -euxo pipefail
+          zsh ios/scripts/package_ipa.sh
+          zsh ios/scripts/package_ipa.sh --trollstore
+          cp "$HOME/Desktop/Henge.ipa" "$CM_BUILD_DIR/Henge.ipa"
+          cp "$HOME/Desktop/Henge.tipa" "$CM_BUILD_DIR/Henge.tipa"
+
+    artifacts:
+      - Henge.ipa
+      - Henge.tipa

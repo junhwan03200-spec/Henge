@@ -45,6 +45,8 @@ static os_unfair_lock display_lock = OS_UNFAIR_LOCK_INIT;
 static CFTypeRef display_layer;
 static int display_layer_set;
 static _Atomic(HvPvgLite *) display_pvg; /* published only when the board is ready */
+/* The host's screen is on its side: the display's offered modes swap width and height. */
+static int display_swap_wanted;
 /* The walk cache's gate (HV_WC, mmu.c) was opened: this boot has drawn. */
 static int wc_gate_on;
 /* 1 while the refresh thread runs (see refresh_loop): board_poll is the fallback when it could not
@@ -58,6 +60,12 @@ static uint64_t boot_args_offset;
 static double boot_last_scan;
 static int net_on;
 static int dt_fixup_on;
+/* XNU entry: the engine's dispatcher calls this on CPU 0 before the first high-VA block runs,
+   so the device tree's last growth and boot_args length update happen before XNU's DTEnd is set. */
+static void on_kernel_entry(HvMachine *mm) {
+    (void)mm;
+    if (dt_fixup_on) hv_dt_fixup_kernel_entry();
+}
 static void (*extra_poll)(void);
 static void (*exit_cb)(int);
 static pthread_t secondary_threads[HV_MAX_CPUS], kicker;
@@ -81,6 +89,49 @@ HvMachine *hv_vm_machine(void) { return &m; }
 HvVmapple *hv_vm_board(void) { return &board; }
 HvCpu *hv_vm_cpu(int index) { return index >= 0 && index < ncpus ? &cpus[index] : NULL; }
 int hv_vm_ncpus(void) { return ncpus; }
+
+/* The boot veil's "the guest isn't starting": say what the CPUs are doing, once per boot.
+   A guest stalled before its secondary CPUs come on has its boot CPU in a WFE wait (a
+   ticket lock or a wait loop); the monitored word and the recent block PCs say where. */
+void hv_vm_note_stall(void) {
+    static int told;
+    if (told || !machine_created) return;
+    told = 1;
+    int on = 0;
+    for (int i = 0; i < m.ncpus; i++)
+        if (m.cpus[i] && !m.cpus[i]->off && !m.cpus[i]->halted) on++;
+    fprintf(stderr, "hengevm: stall: %d of %d CPUs on\n", on, m.ncpus);
+    for (int i = 0; i < m.ncpus; i++) {
+        HvCpu *c = m.cpus[i];
+        if (!c) continue;
+        HvPerCpu *p = c->pc_state;
+        fprintf(stderr, "  cpu %d: %s el%u pc %llx daif %llx halted %d in_wait %d irq %d excl %llx size %u val %llx x0 %llx x1 %llx\n",
+                i, c->off ? "off" : "on", c->el, (unsigned long long)c->pc, (unsigned long long)c->daif, c->halted,
+                p ? p->in_wait : -1, p ? p->irq_line : -1, (unsigned long long)c->excl_addr, c->excl_size,
+                (unsigned long long)c->excl_val[0], (unsigned long long)c->x[0], (unsigned long long)c->x[1]);
+        if (c->excl_addr != ~0ull && c->sctlr_el1 & 1) {
+            HvWalk w;
+            hv_mmu_walk(c, c->excl_addr, HV_ACC_READ, c->el, &w);
+            if (w.fsc) {
+                fprintf(stderr, "    monitored word at %llx: walk faulted (%x)\n", (unsigned long long)c->excl_addr, w.fsc);
+            } else {
+                HvRam *r = hv_ram_lookup(&m, w.pa);
+                uint64_t v = 0;
+                if (r && w.pa - r->pa + 8 <= r->size) memcpy(&v, r->host + (w.pa - r->pa), 8);
+                fprintf(stderr, "    monitored word at %llx (pa %llx) = %llx\n", (unsigned long long)c->excl_addr,
+                        (unsigned long long)w.pa, (unsigned long long)v);
+            }
+        }
+        if (p) {
+            fprintf(stderr, "    recent:");
+            for (int k = 0; k < 8 && k < (int)p->nrecent; k++) {
+                uint64_t e = p->recent[(p->nrecent - 1 - k) & 15];
+                fprintf(stderr, " %llx/el%llu", (unsigned long long)(e & ~1ull), (unsigned long long)(e & 1));
+            }
+            fprintf(stderr, "\n");
+        }
+    }
+}
 
 /* arm64 boot_args: {u16 Revision, u16 Version, u64 virtBase, physBase, memSize,
    topOfKernelData, Video {baseAddr, display, rowBytes, width, height, depth}, ...}.
@@ -330,7 +381,7 @@ static void on_ill(int sig, siginfo_t *info, void *ctx) {
                 (unsigned long long)((uint64_t)m.jit.seg_words * m.jit.nseg * 4), m.jit.used, m.jit.end,
                 m.jit.wrapped, m.jit.fill_seg, m.jit.evict_seq, (unsigned long long)m.jit.evict_moved, m.nblocks);
         fprintf(stderr, "  eviction: scan %u/%u done %d, list %u/%u, slots %u/%u, resume %llu; pc is seg %u",
-                m.evict_scan_at, m.evict_scan_words, m.evict_scan_done, m.evict_inc_at, m.evict_inc_n,
+                m.evict_scan_at, m.evict_scan_n, m.evict_scan_done, m.evict_inc_at, m.evict_inc_n,
                 m.evict_slots_at, m.evict_slots_n, (unsigned long long)m.evict_resume_at,
                 hv_jit_seg_of(&m, (const uint32_t *)(uintptr_t)pc));
         if (in_rx && m.jit.seg_words) {
@@ -359,22 +410,25 @@ static void on_ill(int sig, siginfo_t *info, void *ctx) {
                         ci, cpu->el, (unsigned long long)cpu->ttbr0_el1, (unsigned long long)cpu->ttbr1_el1,
                         (unsigned long long)cpu->tcr_el1, (unsigned long long)cpu->sctlr_el1,
                         (unsigned long long)cpu->pstate_extra, hv_tlb_current_asid(cpu));
-                /* x7 is the slot base put_tlb_slot computed: its entry is HV_CPU_TLB past it,
-                   in the layout in force when the block was made (table-major adds the table to x7). */
+                /* T (often x7) is the TLB entry pointer put_tlb_slot computed: x28 + HV_CPU_TLB +
+                   slot*32, plus the table offset in table-major. Slot-major leaves table*32 to the
+                   load; in table-major the offset from x28 is HV_CPU_TLB plus the entry's offset in
+                   cpu->tlb. */
                 uint64_t off = x7 >= x28 ? x7 - x28 : ~0ull;
+                uint64_t tlb_off = off >= HV_CPU_TLB ? off - HV_CPU_TLB : ~0ull;
                 uint64_t tlbsz = (uint64_t)HV_TLB_SIZE * 32u * 4u;
-                if (off != ~0ull && off < tlbsz) {
+                if (tlb_off != ~0ull && tlb_off < tlbsz) {
                     if (hv_tlb_tmajor) {
-                        uint32_t table = (uint32_t)(off / ((uint64_t)HV_TLB_SIZE * 32u));
-                        uint32_t slot = (uint32_t)((off % ((uint64_t)HV_TLB_SIZE * 32u)) / 32u);
+                        uint32_t table = (uint32_t)(tlb_off / ((uint64_t)HV_TLB_SIZE * 32u));
+                        uint32_t slot = (uint32_t)((tlb_off % ((uint64_t)HV_TLB_SIZE * 32u)) / 32u);
                         const HvTlbEntry *e = hv_tlb_ent(cpu, slot, table);
                         fprintf(stderr, "tlb entry at +%llx (cpu %d, table %u slot %u, table-major): read %llx write %llx exec %llx addend %llx\n",
-                                (unsigned long long)(off + HV_CPU_TLB), ci, table, slot,
+                                (unsigned long long)off, ci, table, slot,
                                 (unsigned long long)e->read_tag, (unsigned long long)e->write_tag,
                                 (unsigned long long)e->exec_tag, (unsigned long long)(uint64_t)e->addend);
                     } else {
-                        uint32_t slot = (uint32_t)(off / 128u);
-                        fprintf(stderr, "tlb entry at +%llx (cpu %d, slot %u, slot-major):", (unsigned long long)(off + HV_CPU_TLB), ci, slot);
+                        uint32_t slot = (uint32_t)(tlb_off / 128u);
+                        fprintf(stderr, "tlb entry at +%llx (cpu %d, slot %u, slot-major):", (unsigned long long)off, ci, slot);
                         for (int t = 0; t < 3; t++) {
                             const HvTlbEntry *e = hv_tlb_ent(cpu, slot, t);
                             fprintf(stderr, " [table %d read %llx write %llx exec %llx addend %llx]", t,
@@ -515,16 +569,15 @@ static void on_ill(int sig, siginfo_t *info, void *ctx) {
                     if (cpu->pc_state && cpu->pc_state->ijc) {
                         for (int t = 0; t < HV_IJC_TABLES && ishown < 8; t++) {
                             const uint64_t *tab = (const uint64_t *)(cpu->pc_state->ijc + (size_t)t * (HV_IJC_TABLE_BYTES / 8));
-                            for (size_t i = 0; i < HV_IJC_TABLE_BYTES / 8 && ishown < 8; i += 4) {
-                                for (int w = 0; w < 2 && ishown < 8; w++) {
-                                    uint64_t tag = tab[i + w * 2], host = tab[i + w * 2 + 1];
+                            for (size_t i = 0; i < HV_IJC_TABLE_BYTES / 8 / HV_IJC_SET_U64S && ishown < 8; i++)
+                                for (int w = 0; w < HV_IJC_WAYS && ishown < 8; w++) {
+                                    uint64_t tag = tab[i * HV_IJC_SET_U64S + w * 2], host = tab[i * HV_IJC_SET_U64S + w * 2 + 1];
                                     if (!tag || host < pg || host >= pg + 0x4000) continue;
                                     fprintf(stderr, "  ijc table %d set %zu way %d holds rx+%llx (tag %llx, salt now %llx)\n",
-                                            t, i / 4, w, (unsigned long long)(host - rx), (unsigned long long)tag,
+                                            t, i, w, (unsigned long long)(host - rx), (unsigned long long)tag,
                                             (unsigned long long)cpu->ijc_salt[(t & 1)]);
                                     ishown++;
                                 }
-                            }
                         }
                     }
                 }
@@ -686,6 +739,25 @@ void hv_vm_set_display_layer(void *layer) {
     if (pvg) hv_pvg_lite_set_layer(pvg, layer);
     os_unfair_lock_unlock(&display_lock);
     if (previous) CFRelease(previous);
+}
+
+void hv_vm_set_display_swap_desired(int swapped) {
+    swapped = swapped != 0;
+    __atomic_store_n(&display_swap_wanted, swapped, __ATOMIC_RELEASE);
+    hv_pvg_lite_set_orientation(swapped);
+}
+
+void hv_vm_apply_display_swap(void) {
+    int swapped = __atomic_load_n(&display_swap_wanted, __ATOMIC_ACQUIRE);
+    HvPvgLite *pvg = atomic_load_explicit(&display_pvg, memory_order_acquire);
+    if (pvg) hv_pvg_lite_apply_swap(pvg, swapped);
+    else hv_pvg_lite_set_orientation(swapped);
+}
+
+void hv_vm_set_display_swap(int swapped) {
+    hv_vm_set_display_swap_desired(swapped);
+    HvPvgLite *pvg = atomic_load_explicit(&display_pvg, memory_order_acquire);
+    if (pvg) hv_pvg_lite_apply_swap(pvg, swapped != 0);
 }
 
 uint64_t hv_vm_gpu_frames(void) {
@@ -923,7 +995,10 @@ int hv_vm_create(const HvVmConfig *c, char *err, size_t errlen) {
                 builtin ? "built-in" : "external", model_id, panel_id);
     }
     dt_fixup_on = !c->installer && hv_dt_fixup_start(board.ram, board.ram_size, VMAPPLE_MEM, product_name, model_id, soc_name, board_id);
-    if (dt_fixup_on) hv_dt_fixup_run();
+    if (dt_fixup_on) {
+        hv_dt_fixup_run();
+        m.on_kernel_entry = on_kernel_entry;
+    }
     if (board.net && !c->no_net) {
         if (hv_net_attach(&m, board.net) != 0) fprintf(stderr, "hengevm: user-mode network unavailable\n");
         else net_on = 1;
@@ -939,6 +1014,7 @@ int hv_vm_create(const HvVmConfig *c, char *err, size_t errlen) {
     if (display_layer_set && board.pvg) hv_pvg_lite_set_layer(board.pvg, (void *)display_layer);
     atomic_store_explicit(&display_pvg, board.pvg, memory_order_release);
     os_unfair_lock_unlock(&display_lock);
+    hv_vm_apply_display_swap(); /* the orientation the host asked for before the page is written */
     atomic_store(&input_stopping, 0);
     start_refresh();
     start_cache_saver();
@@ -1315,7 +1391,9 @@ int hv_vm_continue(void) {
     }
     atomic_store(&input_stopping, 0);
     set_pause_state(0);
-    return hv_vm_start(cpu0_ours, exit_cb);
+    int r = hv_vm_start(cpu0_ours, exit_cb);
+    if (r == 0) hv_vm_apply_display_swap(); /* the host may have turned while the Mac was paused */
+    return r;
 }
 
 static void *cpu0_thread(void *unused) {

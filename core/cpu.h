@@ -14,18 +14,22 @@ enum HvHaltReason {
 /* One software TLB entry. host = guest VA + addend. The exec tag is the guest
    VA of the 16 KB page. The read and write tags are that minus HV_TLB_ADJ, so
    translated code checks "same page, and the access ends in it" with one
-   subtract, one add and a shift: VA - tag = offset + ADJ, + bytes - 1 - ADJ
+   subtract, an adjustment and a shift: VA - tag = offset + ADJ, + bytes - 1 - ADJ
    must be below 16 KB. (Only an access that crosses into the next page takes
    the slow path.) Invalid tags are HV_TLB_INVALID, which no address minus it
    brings near 0. A write tag may also be HV_TLB_WRITE_CODE: a writable mapping
    whose page has translated code, so every write takes the slow path (the
    inline check reads it as a tag for a page no guest maps); the entry still
-   maps the page, whose read tag is valid, and C paths use that. */
+   maps the page, whose read tag is valid, and C paths use that.
+
+   read_tag and write_tag each sit next to addend so the inline memory path
+   loads a tag and the addend with one LDP: read_tag at 0, addend at 8,
+   write_tag at 16, exec_tag at 24. */
 typedef struct HvTlbEntry {
-    uint64_t read_tag;
-    uint64_t write_tag;
-    uint64_t exec_tag;
-    int64_t addend;
+    uint64_t read_tag;  /*  0 */
+    int64_t addend;     /*  8 */
+    uint64_t write_tag; /* 16 */
+    uint64_t exec_tag;  /* 24 */
 } HvTlbEntry;
 
 /* exec_tag is the page's VA and its addend in one word: a block chained across pages checks
@@ -35,7 +39,7 @@ static inline uint64_t hv_exec_key(uint64_t page_va, int64_t addend) {
 }
 
 #define HV_TLB_PAGE_BITS 14
-#define HV_TLB_ADJ 15
+#define HV_TLB_ADJ 7 /* 8-byte accesses, the commonest, need no adjustment: bytes - 1 == HV_TLB_ADJ */
 #define HV_TLB_INVALID 0x8080808080808080ull /* what memset(0x80) leaves */
 /* The write tag of a writable mapping whose page has translated code: the page VA is 0x8080808080808000, which
    the inline check's one subtract/shift sees as a different page, so every write takes the slow path. It is
@@ -51,9 +55,15 @@ static inline int hv_tlb_write_code_for(const HvTlbEntry *e, uint64_t va) {
            e->read_tag + HV_TLB_ADJ == (va & ~((1ull << HV_TLB_PAGE_BITS) - 1));
 }
 #define HV_IJC_TABLES 16
-#define HV_RET_BITS 13 /* entries in a return table */
+/* Entries in one flags value's return table. 32768 (512 KB a table; 8 MB for all 16) is four
+   times the old 8192: the 2026-12-27 log of a busy warm boot showed ~979K light branch-cache
+   fills/s, and a return address's slot is its call site's position mod the table size, so
+   call sites 32 KB apart in the kernel collided constantly. The table sits at the start of
+   HvCpu (0x1000) and the TLB after it (0x801000) so both stay inside the 16 MB reach of the
+   translated code's ADD #imm, LSL #12. */
+#define HV_RET_BITS 15
 #define HV_RET_TAB_BYTES ((1u << HV_RET_BITS) * 16)
-#define HV_CPU_RET_TAB 0x801000 /* just past the widened TLB */
+#define HV_CPU_RET_TAB 0x1000 /* right after the fixed header, before the TLB */
 
 /* The walk cache: what a page-table walk last found for a page, so a TLB or fetch miss whose slots
    no longer hold the page does not walk four levels again. Keyed by the address space (for a process,
@@ -66,7 +76,7 @@ static inline int hv_tlb_write_code_for(const HvTlbEntry *e, uint64_t va) {
    cache's back (xnu clearing an access flag or invalidating a PTE, no TLBI) is walked again; a
    table above the leaf is still HV_WC_CHECK's to find. Set-associative: a collision costs a walk,
    never a wrong answer. */
-#define HV_WC_BITS 12 /* 4096 sets of 4 ways: 16384 entries, 1 MB per CPU (a warm profile filled 90K/s of 2048-set ones) */
+#define HV_WC_BITS 14 /* 16384 sets of 4 ways: 65536 entries, 4 MB per CPU (the 2026-12-27 27 log still had 59-149K/s inserts into a full 8192-set cache; the tree PLRU in HvCpu.wc_lru replaces the global clock's random way) */
 #define HV_WC_SETS (1u << HV_WC_BITS)
 #define HV_WC_WAYS 4
 typedef struct HvWalkCacheEntry {
@@ -140,10 +150,14 @@ typedef struct HvCpu {
     uint64_t par_el1;        /* 0x4f0: likewise, read after each AT */
     uint64_t cntvoff;        /* 0x4f8: the virtual counter is the host's less this (m->cntvoff), read inline */
     /* 0x500: what tags in the return tables (ret_tab) are xored with, [0] user, [1] kernel.
-       Bits 63..48, as ijc_salt; a new value empties that half of the tables. */
+       A new value empties that half of the tables without touching them. User salts are
+       (process id << 48) | (generation << 32): the process id is the current ASID's cid
+       (ijc_salt[0]'s top 16 bits), so a process switch keeps each process's returns and
+       switching back finds them again; the generation is bumped (bits 47..32) when a user
+       page or range is flushed. Kernel salts keep their counter in bits 63..48. */
     uint64_t ret_salt[2] __attribute__((aligned(128)));
     uint64_t helper_came_from; /* 0x510: where hv_helper_entry was called from, to tell if it goes back there */
-    uint64_t inline_pad;     /* 0x518: leaves slot open for win_base (#157) before the inline sysregs */
+    uint64_t memslow_thunk;  /* 0x518: hv_memslow_thunk (shared TLB-miss slow path) */
     /* 0x520..0x578: 12 inline-accessible sysregs fitting in the alignment gap before the timer
        registers; then 0x580..0x590: the generic timer registers read inline (translate.c). */
     uint64_t ttbr0_el1;      /* 0x520 */
@@ -179,15 +193,21 @@ typedef struct HvCpu {
     uint64_t gic_ptr;        /* 0x5e8 */
     uint64_t gic_cpu_idx;    /* 0x5f0 */
     uint64_t gic_fast_fn;    /* 0x5f8 */
-    /* 0x600: [0] EL0 and unprivileged accesses, [1] EL1, [2] EL1 with PSTATE.PAN set,
+    /* 0x600: &pc_state->tlb_smc[0], the code-page store island's per-slot SMC word pairs (x28 is
+       in reach of one ADD #imm, LSL #12; keep what comes after 16 MB away). */
+    uint64_t tlb_smc_base;   /* 0x600 */
+    uint64_t smc_kept_block; /* 0x608: code-page stores the island kept in the block (hv_stats_total adds it to smc_kept) */
+    /* 0x1000: the return tables (HV_RET_BITS entries of {tag, host address} for each flags
+       value), and 0x801000: the TLB. Both are fixed offsets from x28 that translated code
+       reaches with one ADD #imm, LSL #12 (the constants the emitter builds must stay below
+       16 MB). */
+    uint8_t ret_tab[HV_IJC_TABLES][HV_RET_TAB_BYTES] __attribute__((aligned(4096)));
+    /* [0] EL0 and unprivileged accesses, [1] EL1, [2] EL1 with PSTATE.PAN set,
        so toggling PAN (the kernel does it around every user copy) flushes nothing.
-       [slot][EL0, EL1, EL1 with PAN, unused]: a slot's three in one 128-byte cache line. */
-    HvTlbEntry tlb[HV_TLB_SIZE * 4] __attribute__((aligned(128))); /* four tables; where an entry is: hv_tlb_code */
-    /* Each flags value's return table: {tag, host address} of the code after a call, by the
-       return address's low bits (see put_call). At a multiple of 4 KB from the HvCpu, as the
-       translated code adds it with one ADD. */
-    char ret_pad[HV_CPU_RET_TAB - 0x600 - (HV_TLB_SIZE * 4 * 32)];
-    uint8_t ret_tab[HV_IJC_TABLES][HV_RET_TAB_BYTES];
+       Table-major unless HV_TLBT=0: the three tables sit at 0, 2 MB and 4 MB, and
+       the base is 4 KB aligned so the translated pointer adds its table offset with
+       one ADD. */
+    HvTlbEntry tlb[HV_TLB_SIZE * 4] __attribute__((aligned(4096))); /* four tables; where an entry is: hv_tlb_code */
 
     /* The rest is only touched by C. */
     struct HvMachine *m;
@@ -249,6 +269,7 @@ typedef struct HvCpu {
     int parked_off;          /* off, and its thread is waiting (so CPU_ON may reset it) */
     /* The walk cache (HvWalkCacheEntry above). Last, past everything translated code addresses. */
     HvWalkCacheEntry wc[HV_WC_SETS][HV_WC_WAYS] __attribute__((aligned(128)));
+    uint8_t wc_lru[HV_WC_SETS]; /* tree PLRU bits per set: 3 bits, one byte a set */
     uint32_t wc_gen[2];      /* bumped to drop a whole half: [0] user, [1] kernel (another CPU may bump it) */
     /* Per-address-space generation, hashed on the TTBR0 value: a TLBI by ASID, or the same TTBR0
        rewritten, bumps one slot, so a switch away keeps a space's walks and the others' survive
@@ -304,13 +325,14 @@ typedef struct HvCpu {
 #define HV_CPU_SPSEL       0x3fc
 #define HV_CPU_SP_EL1      0x398
 #define HV_CPU_IJC_TAB     0x440
-#define HV_CPU_TLB         0x600
+#define HV_CPU_TLB         0x801000 /* after the return tables */
 #define HV_CPU_RET_SALT    0x500
 #define HV_CPU_GADDEND     0x4c0
 #define HV_CPU_XJUMP_THUNK 0x4e0
 #define HV_CPU_TCR_EL1     0x4e8
 #define HV_CPU_PAR_EL1     0x4f0
 #define HV_CPU_CNTVOFF     0x4f8
+#define HV_CPU_MEMSLOW_THUNK 0x518
 #define HV_CPU_TTBR0_EL1   0x520
 #define HV_CPU_TTBR1_EL1   0x528
 #define HV_CPU_CONTEXTIDR_EL1 0x530
@@ -336,14 +358,28 @@ typedef struct HvCpu {
 #define HV_CPU_GIC_PTR      0x5e8
 #define HV_CPU_GIC_CPU_IDX  0x5f0
 #define HV_CPU_GIC_FAST_FN  0x5f8
+#define HV_CPU_TLB_SMC_BASE 0x600 /* &pc_state->tlb_smc[0]: the code-page store island's SMC word pairs */
+#define HV_CPU_SMC_KEPT_BLOCK 0x608 /* the island's kept stores (hv_stats_total adds them to smc_kept) */
 #define HV_CPU_CNTP_CTL    0x588
 #define HV_CPU_CNTP_CVAL   0x590
 
-/* Indirect-branch cache: one table per block-flags value, 64K entries of 16 bytes,
-   indexed by ((va ^ va >> 16) >> 2) so code at the same offset in different pages spreads out. */
+/* Indirect-branch cache: one table per block-flags value, HV_IJC_WAYS ways to a set.
+   The table keeps 1 << HV_IJC_BITS entries of 16 bytes (4 MB a table): 8 ways in each of
+   32768 sets. The 2026-12-27 log still showed ~1M light fills/s, and two ways threw a live
+   target out on every collision with a third; the boot27 benchmark's 8 targets hashing to
+   one set missed every branch. Way 0 stays the single tag check translated code makes; a
+   miss scans the other ways in the shared thunk, and a fill puts the newest at way 0 and
+   shifts the rest down, dropping way 7. Same memory as the 2-way table it replaces. */
 #define HV_IJC_BITS 18
 #define HV_UCODE_BITS 18
+#define HV_IJC_WAYS 8
+#define HV_IJC_SET_BITS (HV_IJC_BITS - 3)
+#define HV_IJC_SET_BYTES (HV_IJC_WAYS * 16)
+#define HV_IJC_SET_U64S (HV_IJC_WAYS * 2)
+#define HV_IJC_SET_SHIFT 7 /* log2(HV_IJC_SET_BYTES), used by translated code's ADD #imm, LSL #shift */
 #define HV_IJC_TABLE_BYTES ((1u << HV_IJC_BITS) * 16)
+_Static_assert((1u << HV_IJC_SET_SHIFT) == HV_IJC_SET_BYTES, "the IBC set shift matches its size");
+_Static_assert((1u << HV_IJC_SET_BITS) * HV_IJC_WAYS == (1u << HV_IJC_BITS), "the IBC set count matches its ways and entries");
 #define HV_CPU_TLB_EL      32 /* between a slot's tables */
 
 _Static_assert(offsetof(HvCpu, sp) == HV_CPU_SP, "HvCpu layout");
@@ -361,6 +397,7 @@ _Static_assert(offsetof(HvCpu, tlb) == HV_CPU_TLB, "HvCpu layout");
 _Static_assert(offsetof(HvCpu, ret_salt) == HV_CPU_RET_SALT, "HvCpu layout");
 _Static_assert(offsetof(HvCpu, tcr_el1) == HV_CPU_TCR_EL1, "HvCpu layout");
 _Static_assert(offsetof(HvCpu, cntvoff) == HV_CPU_CNTVOFF, "HvCpu layout");
+_Static_assert(offsetof(HvCpu, memslow_thunk) == HV_CPU_MEMSLOW_THUNK, "HvCpu layout");
 _Static_assert(offsetof(HvCpu, ttbr0_el1) == HV_CPU_TTBR0_EL1, "HvCpu layout");
 _Static_assert(offsetof(HvCpu, ttbr1_el1) == HV_CPU_TTBR1_EL1, "HvCpu layout");
 _Static_assert(offsetof(HvCpu, contextidr_el1) == HV_CPU_CONTEXTIDR_EL1, "HvCpu layout");
@@ -412,6 +449,11 @@ _Static_assert(offsetof(HvCpu, sp_el1) == HV_CPU_SP_EL1, "HvCpu layout");
 _Static_assert(offsetof(HvCpu, ijc_tab) == HV_CPU_IJC_TAB, "HvCpu layout");
 _Static_assert(HV_IJC_TABLES == 16, "ijc_tab has one pointer per table");
 _Static_assert(sizeof(HvTlbEntry) == 32, "TLB entries are indexed with lsl #5");
+_Static_assert(offsetof(HvTlbEntry, addend) == 8 && offsetof(HvTlbEntry, write_tag) == 16 &&
+               offsetof(HvTlbEntry, exec_tag) == 24, "TLB entry field layout used by translated code");
+_Static_assert(HV_CPU_TLB % 4096 == 0, "TLB base is added to its table offset with one ADD #imm, LSL #12");
+_Static_assert(offsetof(HvCpu, tlb_smc_base) == HV_CPU_TLB_SMC_BASE, "HvCpu layout");
+_Static_assert(offsetof(HvCpu, smc_kept_block) == HV_CPU_SMC_KEPT_BLOCK, "HvCpu layout");
 
 /* Why the last block returned to the dispatcher. */
 enum {

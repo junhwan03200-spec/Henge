@@ -846,14 +846,51 @@ struct SessionToolsRise: ViewModifier {
     }
 }
 
-/// A session control floating over the Mac's screen: it gives under the finger.
+/// A session control floating over the Mac's screen: it gives under the finger, and a single
+/// tap holds that give long enough to be seen instead of passing too fast to draw.
 struct DeskToolButtonStyle: ButtonStyle {
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     func makeBody(configuration: Configuration) -> some View {
+        DeskToolButtonBody(configuration: configuration)
+    }
+}
+
+/// One tool button's give: down as soon as the finger lands, and held down to `minimumGive`
+/// even when the tap lifts sooner, then let go on `DeskMotion.press` as a press is.
+private struct DeskToolButtonBody: View {
+    let configuration: ButtonStyleConfiguration
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @State private var give = false
+    @State private var downAt = Date.distantPast
+    @State private var releaseToken = 0
+
+    /// The shortest give a tap gets: a finger does not stay down long enough for the spring's
+    /// dip to read, so the down state is kept at least this long before it lets go.
+    private static let minimumGive: TimeInterval = 0.15
+
+    var body: some View {
         configuration.label
-            .scaleEffect(configuration.isPressed ? 0.86 : 1)
-            .opacity(configuration.isPressed ? 0.75 : 1)
-            .animation(reduceMotion ? nil : DeskMotion.press, value: configuration.isPressed)
+            .scaleEffect(give ? 0.86 : 1)
+            .opacity(give ? 0.75 : 1)
+            .animation(reduceMotion ? nil : DeskMotion.press, value: give)
+            .onChange(of: configuration.isPressed, initial: true) { _, pressed in
+                if pressed {
+                    releaseToken += 1
+                    downAt = Date()
+                    give = true
+                } else if give {
+                    let remaining = Self.minimumGive - Date().timeIntervalSince(downAt)
+                    releaseToken += 1
+                    if remaining > 0 {
+                        let token = releaseToken
+                        DispatchQueue.main.asyncAfter(deadline: .now() + remaining) {
+                            guard token == releaseToken else { return }
+                            give = false
+                        }
+                    } else {
+                        give = false
+                    }
+                }
+            }
     }
 }
 
@@ -1494,6 +1531,10 @@ struct DeskPageEdge: View {
     /// lower than its scroll view's top (the session's Details pins on its Done pill's
     /// row, `Desk.detailsPinTop`). The pushed pages pass nothing: their line is their top.
     var pinnedTop: CGFloat = 0
+    /// A full-page backdrop to fade in place of `tint`'s flat colour: the session's Details
+    /// passes its blurred, washed Mac, so the edge is the same tinted blur the page draws
+    /// behind its content instead of a black band over it. Nil keeps the tint gradient.
+    var backdrop: AnyView? = nil
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     /// The edge's own reading of the pin, eased on the pin spring: the copy's handover is
     /// instant, its travel and the edge's growth behind it are not.
@@ -1501,15 +1542,32 @@ struct DeskPageEdge: View {
     /// The title's drawn size (large, unscaled): its centred place comes from it.
     @State private var titleSize: CGSize = .zero
 
+    private var height: CGFloat {
+        Desk.edgeHeight + (Desk.edgePinnedHeight - Desk.edgeHeight) * (eased ? 1 : 0)
+    }
+
     var body: some View {
         ZStack(alignment: .top) {
-            LinearGradient(stops: [
-                .init(color: tint.opacity(0.96), location: 0),
-                .init(color: tint.opacity(0), location: 1),
-            ], startPoint: .top, endPoint: .bottom)
-            .frame(height: Desk.edgeHeight + (Desk.edgePinnedHeight - Desk.edgeHeight) * (eased ? 1 : 0))
-            .frame(maxWidth: .infinity)
-            .ignoresSafeArea(edges: .top)
+            if let backdrop {
+                backdrop
+                    .mask {
+                        LinearGradient(stops: [
+                            .init(color: .white.opacity(0.96), location: 0),
+                            .init(color: .clear, location: 1),
+                        ], startPoint: .top, endPoint: .bottom)
+                        .frame(height: height)
+                        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
+                    }
+                    .ignoresSafeArea()
+            } else {
+                LinearGradient(stops: [
+                    .init(color: tint.opacity(0.96), location: 0),
+                    .init(color: tint.opacity(0), location: 1),
+                ], startPoint: .top, endPoint: .bottom)
+                .frame(height: height)
+                .frame(maxWidth: .infinity)
+                .ignoresSafeArea(edges: .top)
+            }
             GeometryReader { geo in
                 let column = min(geo.size.width, 680)
                 let leading = (geo.size.width - column) / 2 + 24
@@ -1733,14 +1791,16 @@ enum MacPreview {
     }
 
     /// Off the main thread.
-    static func save(for mac: VirtualMac) {
-        let url = file(for: mac), width = previewWidth, height = Int(CGFloat(previewWidth) / mac.aspect)
+    static func save(for mac: VirtualMac, aspect: CGFloat? = nil) {
+        let shape = aspect ?? mac.aspect
+        let url = file(for: mac), width = previewWidth, height = max(1, Int(CGFloat(previewWidth) / shape))
         Task.detached(priority: .utility) { write(to: url, width: width, height: height) }
     }
 
     /// Before the machine stops, while there is still a screen to read.
-    static func saveNow(for mac: VirtualMac) {
-        write(to: file(for: mac), width: previewWidth, height: Int(CGFloat(previewWidth) / mac.aspect))
+    static func saveNow(for mac: VirtualMac, aspect: CGFloat? = nil) {
+        let shape = aspect ?? mac.aspect
+        write(to: file(for: mac), width: previewWidth, height: max(1, Int(CGFloat(previewWidth) / shape)))
     }
 
     private static func write(to url: URL, width: Int, height: Int) {

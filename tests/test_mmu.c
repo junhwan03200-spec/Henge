@@ -5,12 +5,13 @@
 #include <string.h>
 
 #include "machine.h"
+#include "anchor.h"
 #include "memop.h"
 #include "mmu.h"
 #include "sysreg.h"
 
 #define PT_PA 0x80000000ull
-#define PT_SIZE (4u << 20) /* the tables these checks build: the walk cache's need a few roots of their own */
+#define PT_SIZE (8u << 20) /* the tables these checks build: the walk cache's need a few roots of their own */
 
 static uint8_t *pt;
 static uint64_t pt_next;
@@ -325,7 +326,7 @@ int main(void) {
         for (int i = 0; i < 3; i++) {
             fake[i] = (HvBlock){.va = vas[i], .flags = 0, .code = (uint32_t *)(uintptr_t)0x1234};
             hv_ijc_fill(&cpu, &fake[i]);
-            ents[i] = m.percpu[0].ijc + (size_t)hv_ijc_index(vas[i] ^ salt) * 2;
+            ents[i] = hv_ijc_set_ptr(m.percpu[0].ijc, vas[i] ^ salt);
         }
         hv_tlb_flush_va_asid(&cpu, 0x100004000ull, 7);
         int want[3] = {0, 0, 1};
@@ -346,8 +347,72 @@ int main(void) {
         hv_tlb_flush_va_asid(&cpu, 0x100008000ull, -1); /* all address spaces */
         checks++;
         uint64_t now = vas[2] ^ cpu.ijc_salt[0]; /* what a lookup would compare against now */
-        if (m.percpu[0].ijc[(size_t)hv_ijc_index(now) * 2] == now) {
+        if (hv_ijc_set_ptr(m.percpu[0].ijc, now)[0] == now) {
             printf("  FAIL an all-ASID TLBI kept the entry\n");
+            failures++;
+        }
+    }
+
+    /* The indirect-branch cache has eight ways a set: targets hashing to one set stay cached
+       until a ninth arrives, a fill of a cached target moves it back to way 0 without losing
+       another, and a kernel high-VA target (top 16 bits 0xffff) fills and is found the same. */
+    {
+        hv_cpu_reset(&cpu, &m);
+        cpu.tcr_el1 = 0;
+        cpu.ttbr0_el1 = 7ull << 48;
+        hv_ijc_switch(&cpu);
+        uint64_t salt = cpu.ijc_salt[0];
+        const uint64_t deltas[3] = {(1ull << 19) | (1ull << 3), (1ull << 20) | (1ull << 4),
+                                    (1ull << 21) | (1ull << 5)};
+        static uint64_t vas[9];
+        static HvBlock fake[9];
+        for (int k = 0; k < 8; k++) {
+            uint64_t a = 0x100000000ull;
+            for (int b = 0; b < 3; b++)
+                if ((k >> b) & 1) a ^= deltas[b];
+            vas[k] = a;
+            fake[k] = (HvBlock){.va = a, .flags = 0, .code = (uint32_t *)(uintptr_t)(0x1000 + k * 0x10)};
+        }
+        /* The first eight share one set (their hash terms cancel); bit 17 of a VA only reaches
+           hash bits outside the 15-bit set index, so this ninth does too. */
+        uint64_t want_set = hv_ijc_set(vas[0] ^ salt);
+        int same = 1;
+        for (int k = 0; k < 8; k++)
+            if (hv_ijc_set(vas[k] ^ salt) != want_set) same = 0;
+        vas[8] = 0x100020000ull;
+        fake[8] = (HvBlock){.va = vas[8], .flags = 0, .code = (uint32_t *)(uintptr_t)0x1080};
+        if (hv_ijc_set(vas[8] ^ salt) != want_set) same = 0;
+        checks++;
+        if (!same) printf("  FAIL ibc ways: test targets do not collide\n"), failures++;
+        uint64_t *tab = m.percpu[0].ijc;
+        uint64_t *set = hv_ijc_set_ptr(tab, vas[0] ^ salt);
+        for (int k = 0; k < 8; k++) hv_ijc_fill(&cpu, &fake[k]);
+        int all = 1;
+        for (int k = 0; k < 8; k++) all &= hv_ijc_lookup(tab, vas[k] ^ salt) != NULL;
+        checks++;
+        if (!all || set[2 * (HV_IJC_WAYS - 1)] != (vas[0] ^ salt)) {
+            printf("  FAIL ibc ways: 8 colliding targets not all kept (all %d, oldest %llx)\n", all,
+                   (unsigned long long)set[2 * (HV_IJC_WAYS - 1)]);
+            failures++;
+        }
+        hv_ijc_fill(&cpu, &fake[3]); /* refresh an entry: moves to way 0, keeps the others */
+        all = hv_ijc_lookup(tab, vas[3] ^ salt) == set && set[0] == (vas[3] ^ salt);
+        for (int k = 0; k < 8; k++) all &= hv_ijc_lookup(tab, vas[k] ^ salt) != NULL;
+        checks++;
+        if (!all) printf("  FAIL ibc ways: refilling a cached target lost another\n"), failures++;
+        hv_ijc_fill(&cpu, &fake[8]); /* a ninth target drops one */
+        int n = 0;
+        for (int w = 0; w < HV_IJC_WAYS; w++) n += set[2 * w] != 0;
+        all = hv_ijc_lookup(tab, vas[8] ^ salt) != NULL && n == HV_IJC_WAYS;
+        checks++;
+        if (!all) printf("  FAIL ibc ways: ninth target or way count wrong (%d ways)\n", n), failures++;
+        HvBlock kb = {.va = 0xfffffe0010004010ull, .flags = HV_BLOCK_EL1, .code = (uint32_t *)(uintptr_t)0x5678};
+        hv_ijc_fill(&cpu, &kb);
+        uint64_t *tab1 = m.percpu[0].ijc + (size_t)(HV_BLOCK_EL1 & (HV_IJC_TABLES - 1)) * (HV_IJC_TABLE_BYTES / 8);
+        uint64_t ktag = kb.va ^ cpu.ijc_salt[1];
+        checks++;
+        if (hv_ijc_set_ptr(tab1, ktag)[0] != ktag || hv_ijc_lookup(tab1, ktag) == NULL) {
+            printf("  FAIL ibc ways: kernel high-VA target not cached and found\n");
             failures++;
         }
     }
@@ -367,7 +432,7 @@ int main(void) {
         for (int i = 0; i < 2; i++) {
             fake[i] = (HvBlock){.va = vas[i], .flags = 0, .code = (uint32_t *)(uintptr_t)0x1234};
             hv_ijc_fill(&cpu, &fake[i]);
-            ents[i] = m.percpu[0].ijc + (size_t)hv_ijc_index(vas[i] ^ salt) * 2;
+            ents[i] = hv_ijc_set_ptr(m.percpu[0].ijc, vas[i] ^ salt);
         }
         hv_ijc_drop_range(&cpu, 0x200000000ull, 128ull << 20, 7);
         checks += 3;
@@ -387,7 +452,7 @@ int main(void) {
         const uint64_t va = 0x100004010ull; /* low VA, bit 55 clear, EL1 flags */
         uint64_t salt = cpu.ijc_salt[1];
         uint64_t *tab1 = m.percpu[0].ijc + (size_t)(HV_BLOCK_EL1 & (HV_IJC_TABLES - 1)) * (HV_IJC_TABLE_BYTES / 8);
-        uint64_t *ent1 = tab1 + (size_t)hv_ijc_index(va ^ salt) * 2;
+        uint64_t *ent1 = hv_ijc_set_ptr(tab1, va ^ salt);
         HvBlock fake = {.va = va, .flags = HV_BLOCK_EL1, .code = (uint32_t *)(uintptr_t)0x1234};
         hv_ijc_fill(&cpu, &fake);
         checks++;
@@ -434,10 +499,10 @@ int main(void) {
         *b = (HvBlock){.va = rva, .pa = rpa, .code = m.jit.base + 16, .ram = zram, .gen = gen, .flags = HV_BLOCK_EL1, .ninsns = 1};
         b->next = saved;
         m.hash[h] = b;
-        void *code = hv_ijc_resolve(&cpu, rva, HV_BLOCK_EL1);
+        void *code = hv_ijc_resolve(&cpu, rva, HV_BLOCK_EL1, 0);
         uint64_t rsalt = cpu.ijc_salt[1];
-        uint64_t *rent = m.percpu[0].ijc + (size_t)(HV_BLOCK_EL1 & (HV_IJC_TABLES - 1)) * (HV_IJC_TABLE_BYTES / 8) +
-                         (size_t)hv_ijc_index(rva ^ rsalt) * 2;
+        uint64_t *rent = hv_ijc_set_ptr(m.percpu[0].ijc + (size_t)(HV_BLOCK_EL1 & (HV_IJC_TABLES - 1)) * (HV_IJC_TABLE_BYTES / 8),
+                                        rva ^ rsalt);
         checks += 2;
         if (code != b->code) {
             printf("  FAIL low-VA EL1 target did not resolve from the branch cache lookup\n");
@@ -472,7 +537,7 @@ int main(void) {
             for (int i = 0; i < 2; i++) {
                 fb[i] = (HvBlock){.va = (i ? Q + 0x20 : P + 0x10), .flags = 0, .code = (uint32_t *)(uintptr_t)0x1234};
                 hv_ijc_fill(&cpu, &fb[i]);
-                ents[i] = m.percpu[0].ijc + (size_t)hv_ijc_index(fb[i].va ^ salt) * 2;
+                ents[i] = hv_ijc_set_ptr(m.percpu[0].ijc, fb[i].va ^ salt);
             }
             r->code_pages[10] = 1;
             r->ijc_va[10] = cases[c].note;
@@ -490,6 +555,114 @@ int main(void) {
         }
         hv_knob[HV_K_IJCPAGES] = knob;
         hv_self = self;
+    }
+
+    /* User return-table salts belong to the address space: a switch keeps each space's returns
+       (the salt's top 16 bits are the ASID's cid), switching back restores the same salt, and a
+       user range flush bumps the generation (bits 47..32) for every process so no stale return
+       matches. An ASID drop gives the space a fresh id. */
+    {
+        hv_cpu_reset(&cpu, &m);
+        cpu.tcr_el1 = 0;
+        uint64_t ra = alloc_table(), rb = alloc_table();
+        cpu.ttbr0_el1 = ra | 0x31ull << 48;
+        hv_ijc_switch(&cpu);
+        uint64_t sa = cpu.ret_salt[0], ca = cpu.asid_cid[0x31];
+        checks++;
+        if (ca == 0 || (sa >> 48) != ca) printf("  FAIL return salt: not tied to the ASID's id\n"), failures++;
+        uint64_t kg = (sa >> 32) & 0xffff;
+        uint64_t ks = cpu.ret_salt[1];
+        cpu.ttbr0_el1 = rb | 0x32ull << 48;
+        hv_ijc_switch(&cpu);
+        uint64_t sb = cpu.ret_salt[0];
+        checks += 2;
+        if ((sb >> 48) == (sa >> 48)) printf("  FAIL return salt: two processes share an id\n"), failures++;
+        if (cpu.ret_salt[1] != ks) printf("  FAIL return salt: a user switch moved the kernel salt\n"), failures++;
+        cpu.ttbr0_el1 = ra | 0x31ull << 48;
+        hv_ijc_switch(&cpu);
+        checks++;
+        if (cpu.ret_salt[0] != sa) printf("  FAIL return salt: switching back lost the process's entries\n"), failures++;
+        hv_ijc_drop_range(&cpu, 0x200000000ull, 128ull << 20, 0x32); /* a range in a non-current space */
+        uint64_t sg = cpu.ret_salt[0];
+        checks += 2;
+        if ((sg >> 48) != (sa >> 48) || ((sg >> 32) & 0xffff) == kg)
+            printf("  FAIL return salt: a user range flush did not bump the generation\n"), failures++;
+        hv_ijc_drop_va(&cpu, 0x200000010ull, 0x32); /* a page in a non-current space */
+        uint64_t sp = cpu.ret_salt[0];
+        checks += 2;
+        if ((sp >> 48) != (sa >> 48) || ((sp >> 32) & 0xffff) == ((sg >> 32) & 0xffff))
+            printf("  FAIL return salt: a user page flush did not bump the generation\n"), failures++;
+        cpu.ttbr0_el1 = rb | 0x32ull << 48;
+        hv_ijc_switch(&cpu);
+        cpu.ttbr0_el1 = ra | 0x31ull << 48;
+        hv_ijc_switch(&cpu);
+        checks++;
+        if (cpu.ret_salt[0] != sp) printf("  FAIL return salt: switch restored a flushed generation\n"), failures++;
+        hv_ijc_drop_asid(&cpu, 0x31);
+        checks++;
+        if (cpu.ret_salt[0] == sp || !(cpu.ret_salt[0] >> 48)) printf("  FAIL return salt: ASID drop kept the old salt\n"), failures++;
+    }
+
+    /* A user mapping's translation anchor: the descent from a block's page finds the bottom of
+       the contiguous readable run it executes in (an image's text sits on its PAGEZERO hole, so
+       the run's base is the text's first page), the registry answers for the whole extent
+       afterwards, and a run the descent cannot finish is remembered so it is not walked for
+       again. The kernel rule still answers kernel blocks. */
+    {
+        hv_cpu_reset(&cpu, &m);
+        cpu.tcr_el1 = 16 | 2u << 14 | 5ull << 32;      /* T0SZ 16, TG0 16K, IPS 48 bits */
+        cpu.sctlr_el1 |= 1;
+        uint64_t r = alloc_table();
+        cpu.ttbr0_el1 = r | 0x40ull << 48;
+        hv_ijc_switch(&cpu);
+        /* Two runs: one with a hole below (an image's text on its PAGEZERO), one mapped
+           contiguously below itself further than the descent's step cap (the descent gives up,
+           remembers the range, and a later block there does not walk again). */
+        const uint64_t image_text = 0x0000001000000000ull;
+        const uint64_t deep_top = 0x000000100000000ull;   /* 256 MB, mapped 24 pages below itself */
+        setenv("HV_ANCHOR_WALK_STEPS", "8", 1);           /* the cap the descent reads on its first use */
+        uint64_t pa = 0xA0000000ull;
+        map(r, 14, 48, image_text, 3, pa | PAGE | AF | AP(1), 0);
+        map(r, 14, 48, image_text + (1ull << 14), 3, (pa + 0x4000) | PAGE | AF | AP(1), 0);
+        for (int i = 0; i < 24; i++)
+            map(r, 14, 48, deep_top - (uint64_t)i * (1ull << 14), 3,
+                (pa + 0x80000 + (uint64_t)i * 0x4000) | PAGE | AF | AP(1), 0);
+        /* A block at the image's text: the descent stops at the hole below it. */
+        uint64_t a1 = hv_anchor_for_block(&cpu, image_text, 1);
+        checks++;
+        if (a1 != image_text) printf("  FAIL anchor: image anchor %llx, expected %llx\n",
+                                     (unsigned long long)a1, (unsigned long long)image_text), failures++;
+        checks++;
+        if (hv_map_anchor_lookup(&m, image_text + 0x4000, 1) != 0)
+            printf("  FAIL anchor: the extent covered a page no descent had confirmed\n"), failures++;
+        /* A block there walks down to the known base, and the extent grows over what it walked. */
+        checks++;
+        if (hv_anchor_for_block(&cpu, image_text + 0x4000, 1) != a1)
+            printf("  FAIL anchor: a block beside the extent did not find the same base\n"), failures++;
+        checks++;
+        if (hv_map_anchor_lookup(&m, image_text + 0x4000, 1) != a1)
+            printf("  FAIL anchor: the extent did not grow over the block's page\n"), failures++;
+        /* The long run: the descent walks past its cap and publishes a no-anchor range. */
+        checks++;
+        if (hv_anchor_for_block(&cpu, deep_top, 1) != 0)
+            printf("  FAIL anchor: a run past the descent's cap got an anchor\n"), failures++;
+        checks++;
+        if (hv_anchor_for_block(&cpu, deep_top - 4 * (1ull << 14), 1) != 0)
+            printf("  FAIL anchor: the capped run was walked for again\n"), failures++;
+        unsetenv("HV_ANCHOR_WALK_STEPS");
+        /* Kernel blocks keep the text anchor's rule, whatever their mapping; an EL1 block at a
+           user VA is never anchored to a user mapping's extent. */
+        checks++;
+        if (hv_map_anchor_lookup(&m, image_text, 0) != 0)
+            printf("  FAIL anchor: an EL1 block took a user mapping's extent\n"), failures++;
+        m.text_anchor = 0xfffffe0000000000ull;
+        checks++;
+        if (hv_anchor_for_block(&cpu, 0xfffffe0001000000ull, 0) != m.text_anchor)
+            printf("  FAIL anchor: a kernel block lost the text anchor\n"), failures++;
+        checks++;
+        if (hv_anchor_for_block(&cpu, image_text, 1) != a1)
+            printf("  FAIL anchor: the kernel anchor shadowed a user mapping\n"), failures++;
+        m.text_anchor = 0;
     }
 
     /* A code change unchains the exits from other pages chained into its page, and only those: each page's are a list
@@ -543,7 +716,7 @@ int main(void) {
         if (hv_mmu_access(&cpu, va, HV_ACC_WRITE, 1, &pa) || pa != 0xA0000000ull)
             printf("  FAIL DC ZVA: page did not fill (%llx)\n", (unsigned long long)pa), failures++;
         __atomic_store_n(&ram->code_pages[0], 1, __ATOMIC_SEQ_CST);
-        ram->code_mask[0] = ~0ull;
+        ram->smc[0].mask = ~0ull;
         hv_tlb_protect_code_page(&cpu, ram, 0);
         HvTlbEntry *e = hv_tlb_ent(&cpu, (uint32_t)(va >> HV_TLB_PAGE_BITS) & (HV_TLB_SIZE - 1), hv_tlb_table(&cpu, 1));
         checks++;
@@ -553,7 +726,7 @@ int main(void) {
         if (hv_sysreg_sys(&cpu, 0xd50b7420u, 0) != 0) printf("  FAIL DC ZVA: took a fault\n"), failures++;
         checks += 4;
         if (ram->code_pages[0]) printf("  FAIL DC ZVA: page stayed marked as code\n"), failures++;
-        if (ram->code_mask[0]) printf("  FAIL DC ZVA: page's code mask stayed set\n"), failures++;
+        if (ram->smc[0].mask) printf("  FAIL DC ZVA: page's code mask stayed set\n"), failures++;
         if (e->write_tag != va - HV_TLB_ADJ)
             printf("  FAIL DC ZVA: write tag was not refilled (%llx)\n", (unsigned long long)e->write_tag), failures++;
         int block_ok = 1;
@@ -617,12 +790,68 @@ int main(void) {
             printf("  FAIL sentinel: code-page write counted as a TLB miss (slow %llu, conflicts %llu)\n",
                    (unsigned long long)(after.slow_why[1] - before.slow_why[1]),
                    (unsigned long long)(after.tlb_miss_kind[3] - before.tlb_miss_kind[3])), failures++;
+        /* A plain store through the helper into a code page the write keeps (the sentinel's read tag
+           names the mapping) is performed in place: no walk, no code drop, and the kept count rises. */
+        {
+            const uint32_t str_w1_x0 = 0xb9000001u; /* str w1, [x0] */
+            cpu.x[0] = va + 0x80;
+            cpu.x[1] = 0xdeadbeefu;
+            uint64_t gen0 = __atomic_load_n(&ram->page_gen[0], __ATOMIC_RELAXED);
+            uint64_t kept0 = m.stats.smc_kept;
+            m.stats_interval = 1000000;
+            hv_stats_total(&m, &before);
+            rc = hv_mem_emulate(&cpu, str_w1_x0, 0x1000);
+            hv_stats_total(&m, &after);
+            m.stats_interval = 0;
+            checks++;
+            if (rc != 0 || *(uint32_t *)(ram->host + 0x80) != 0xdeadbeefu || !ram->code_pages[0] ||
+                __atomic_load_n(&ram->page_gen[0], __ATOMIC_RELAXED) != gen0 ||
+                after.slow_why[1] != before.slow_why[1] + 1 || m.stats.smc_kept != kept0 + 1)
+                printf("  FAIL kept store: kept write of a code page failed (bytes %08x, code %u)\n",
+                       *(uint32_t *)(ram->host + 0x80), ram->code_pages[0]), failures++;
+            /* A write that does land on a block's bytes drops the page and still writes the word. */
+            __atomic_store_n(&ram->smc[0].mask, hv_code_bits(0x80, 4), __ATOMIC_SEQ_CST);
+            cpu.x[1] = 0x12345678u;
+            rc = hv_mem_emulate(&cpu, str_w1_x0, 0x1000);
+            checks++;
+            if (rc != 0 || *(uint32_t *)(ram->host + 0x80) != 0x12345678u || ram->code_pages[0] ||
+                __atomic_load_n(&ram->page_gen[0], __ATOMIC_RELAXED) == gen0)
+                printf("  FAIL kept store: store on a block's bytes did not drop the page\n"), failures++;
+            /* Put the page back as the sentinel checks below expect it. */
+            ram->code_pages[0] = 1;
+            hv_tlb_protect_code_page(&cpu, ram, 0);
+        }
         ram->code_pages[0] = 0;
         checks++;
         pa = 0;
         if (hv_mmu_access(&cpu, va + 0x40, HV_ACC_WRITE, 1, &pa) != 0 || pa != 0xA0000000ull + 0x40 ||
             e->write_tag != va - HV_TLB_ADJ)
             printf("  FAIL sentinel: cleared code page kept the sentinel (%llx)\n", (unsigned long long)e->write_tag), failures++;
+    }
+
+    /* A refill whose page is already in the TLB for this access returns 1 (the helper's job): the
+       inline check did not fail for a missing mapping, so it failed for something a refill cannot
+       change (a misaligned atomic, say), and returning 0 would send the retry back to the same
+       failing check for ever. */
+    {
+        hv_cpu_reset(&cpu, &m);
+        uint64_t r = alloc_table();
+        cpu.ttbr0_el1 = r | 0x1bull << 48;
+        cpu.mair_el1 = 0x00ff;
+        cpu.tcr_el1 = 16 | 2u << 14 | 25u << 16 | 1u << 30 | 5ull << 32 | 1ull << 37;
+        cpu.sctlr_el1 |= 1;
+        const uint64_t va = 0x320000000ull;
+        map(r, 14, 48, va, 3, 0xA0000000ull | PAGE | AF | AP(1), 0);
+        uint32_t rflags = 1u << 1 | 3u << 3; /* read, table 1, 8 bytes */
+        checks++;
+        if (hv_tlb_refill(&cpu, va + 0x40, rflags) != 0)
+            printf("  FAIL refill progress: first refill did not fill\n"), failures++;
+        checks++;
+        if (hv_tlb_refill(&cpu, va + 0x40, rflags) != 1)
+            printf("  FAIL refill progress: refill of an already-mapped page returned 0\n"), failures++;
+        checks++;
+        if (hv_tlb_refill(&cpu, va + 0x3ffc, rflags) != 1)
+            printf("  FAIL refill progress: page-crossing access returned 0\n"), failures++;
     }
 
     /* Another CPU's big range TLBI (64 user pages of ASID 5: over the 32 done from here by default). With HV_RANGE_DROP it is done from here in one pass:
@@ -1289,6 +1518,182 @@ int main(void) {
         hv_wc_on = wc_on;
     }
 
+    /* TTBR1 with TCR.A1=1: the ASID field is live, but our TLB entries are keyed by VA alone and
+       user entries are dropped on the TTBR0 switch, so a changed ASID changes no translation at
+       all. A changed table base drops only the kernel half, whether or not the ASID field moved
+       with it; an ASID-only write drops nothing (macOS 27's first boot second rewrites TTBR1 with
+       a new ASID ~16K times a second). With A1=0 the ASID field is ignored. */
+    {
+        static HvCpu cpu9;
+        hv_cpu_reset_index(&cpu9, &m, 1);
+        cpu9.el = 1;
+        uint64_t r0 = alloc_table(), r1 = alloc_table(), r2 = alloc_table();
+        cpu9.ttbr0_el1 = r0 | 0x22ull << 48;
+        cpu9.ttbr1_el1 = r1 | 0x1234ull << 48;
+        cpu9.mair_el1 = 0x00ff;
+        cpu9.tcr_el1 = 16 | 2u << 14 | 25u << 16 | 1u << 30 | 5ull << 32 | 1ull << 37 | 1u << 22;
+        cpu9.sctlr_el1 |= 1;
+        const uint64_t vu = 0x710000000ull, vk = 0xffffffc060000000ull;
+        map(r0, 14, 48, vu, 3, 0xA0000000ull | PAGE | AF | AP(1), 0);
+        map(r1, 14, 39, vk, 3, 0xA0000000ull | PAGE | AF | AP(1), 0);
+        map(r2, 14, 39, vk, 3, 0xA0000000ull | PAGE | AF | AP(1), 0);
+        uint64_t pa;
+        hv_mmu_access(&cpu9, vu + 0x20, HV_ACC_READ, 1, &pa);
+        hv_mmu_access(&cpu9, vk + 0x20, HV_ACC_READ, 1, &pa);
+        HvTlbEntry *eu = hv_tlb_ent(&cpu9, (uint32_t)(vu >> HV_TLB_PAGE_BITS) & (HV_TLB_SIZE - 1), 1);
+        HvTlbEntry *ek = hv_tlb_ent(&cpu9, (uint32_t)(vk >> HV_TLB_PAGE_BITS) & (HV_TLB_SIZE - 1), 1);
+        uint64_t f3 = m.stats.flush_why[3], bfl = m.stats.ttbr1_base_flushes, afl = m.stats.ttbr1_asid_flushes;
+        checks++;
+        if (eu->read_tag == HV_TLB_INVALID || ek->read_tag == HV_TLB_INVALID)
+            printf("  FAIL A1 setup: TLB entries not filled\n"), failures++;
+        cpu9.x[1] = r2 | 0x1234ull << 48; /* base changed, ASID unchanged under A1=1 */
+        checks++;
+        if (hv_sysreg_msr(&cpu9, (0xC101u << 5) | 1, 0) != 0) printf("  FAIL A1 MSR TTBR1\n"), failures++;
+        checks += 3;
+        if (eu->read_tag == HV_TLB_INVALID) printf("  FAIL A1 base change dropped a user TLB entry\n"), failures++;
+        if (ek->read_tag != HV_TLB_INVALID) printf("  FAIL A1 base change kept a kernel TLB entry\n"), failures++;
+        if (m.stats.flush_why[3] - f3 != 1 || m.stats.ttbr1_base_flushes - bfl != 1 || m.stats.ttbr1_asid_flushes != afl)
+            printf("  FAIL A1 base change counts: flush %llu base %llu asid %llu\n",
+                   (unsigned long long)(m.stats.flush_why[3] - f3), (unsigned long long)(m.stats.ttbr1_base_flushes - bfl),
+                   (unsigned long long)(m.stats.ttbr1_asid_flushes - afl)), failures++;
+        hv_mmu_access(&cpu9, vk + 0x20, HV_ACC_READ, 1, &pa); /* refill the kernel entry */
+        uint64_t f3b = m.stats.flush_why[3], aflb = m.stats.ttbr1_asid_flushes;
+        cpu9.x[1] = r1 | 0x5678ull << 48; /* base and ASID both changed under A1=1: kernel half only */
+        hv_sysreg_msr(&cpu9, (0xC101u << 5) | 1, 0);
+        checks += 3;
+        if (eu->read_tag == HV_TLB_INVALID) printf("  FAIL A1 base+ASID change dropped a user TLB entry\n"), failures++;
+        if (ek->read_tag != HV_TLB_INVALID) printf("  FAIL A1 base+ASID change kept a kernel TLB entry\n"), failures++;
+        if (m.stats.flush_why[3] - f3b != 1 || m.stats.ttbr1_asid_flushes - aflb != 1)
+            printf("  FAIL A1 base+ASID change counts: flush %llu asid %llu\n", (unsigned long long)(m.stats.flush_why[3] - f3b),
+                   (unsigned long long)(m.stats.ttbr1_asid_flushes - aflb)), failures++;
+        hv_mmu_access(&cpu9, vk + 0x20, HV_ACC_READ, 1, &pa); /* refill the kernel entry */
+        uint64_t f3d = m.stats.flush_why[3], aod = m.stats.ttbr1_asid_only;
+        cpu9.x[1] = r1 | 0x9abcull << 48; /* ASID only under A1=1: nothing changes */
+        hv_sysreg_msr(&cpu9, (0xC101u << 5) | 1, 0);
+        checks += 3;
+        if (eu->read_tag == HV_TLB_INVALID || ek->read_tag == HV_TLB_INVALID)
+            printf("  FAIL A1 ASID-only change flushed the TLB\n"), failures++;
+        if (m.stats.flush_why[3] != f3d) printf("  FAIL A1 ASID-only change counted a flush\n"), failures++;
+        if (m.stats.ttbr1_asid_only - aod != 1)
+            printf("  FAIL A1 ASID-only change not counted (asid_only %llu)\n", (unsigned long long)(m.stats.ttbr1_asid_only - aod)), failures++;
+        cpu9.tcr_el1 &= ~(1ull << 22); /* A1 clear: the ASID field is ignored */
+        hv_mmu_access(&cpu9, vu + 0x20, HV_ACC_READ, 1, &pa);
+        hv_mmu_access(&cpu9, vk + 0x20, HV_ACC_READ, 1, &pa);
+        uint64_t f3c = m.stats.flush_why[3];
+        cpu9.x[1] = r1 | 0xdef0ull << 48;
+        hv_sysreg_msr(&cpu9, (0xC101u << 5) | 1, 0);
+        checks += 3;
+        if (eu->read_tag == HV_TLB_INVALID || ek->read_tag == HV_TLB_INVALID)
+            printf("  FAIL A1=0 ASID-only change flushed the TLB\n"), failures++;
+        if (m.stats.flush_why[3] != f3c) printf("  FAIL A1=0 ASID-only change counted a flush\n"), failures++;
+        if (m.stats.ttbr1_asid_only != aod + 1) printf("  FAIL A1=0 ASID-only change counted asid_only\n"), failures++;
+    }
+
+    /* Device translations (non-RAM leaves) are cached in the small device TLB: a second access answers
+       without walking (one fill for the page), a leaf change behind its back is noticed by the
+       descriptor re-read, the cached permissions are applied per access, and a page TLBI drops it. */
+    {
+        static HvCpu cpu10;
+        hv_cpu_reset_index(&cpu10, &m, 1);
+        uint64_t r = alloc_table();
+        cpu10.ttbr0_el1 = r | 0x23ull << 48;
+        cpu10.mair_el1 = 0x00ff;
+        cpu10.tcr_el1 = 16 | 2u << 14 | 25u << 16 | 1u << 30 | 5ull << 32 | 1ull << 37;
+        cpu10.sctlr_el1 |= 1;
+        const uint64_t va = 0x720000000ull;
+        uint64_t *leaf = map(r, 14, 48, va, 3, 0x40008000ull | PAGE | AF | AP(0), 0);
+        uint64_t pa = 0;
+        int si = m.stats_interval;
+        m.stats_interval = 1000000;
+        HvStats before, after;
+        hv_stats_total(&m, &before);
+        uint32_t fsc1 = hv_mmu_access(&cpu10, va + 0x40, HV_ACC_READ, 1, &pa);
+        uint64_t pa1 = pa;
+        uint32_t fsc2 = hv_mmu_access(&cpu10, va + 0x80, HV_ACC_WRITE, 1, &pa);
+        hv_stats_total(&m, &after);
+        checks += 3;
+        if (fsc1 != 0 || fsc2 != 0 || pa1 != 0x40008040 || pa != 0x40008080)
+            printf("  FAIL device TLB access: fsc %x/%x pa %llx/%llx\n", fsc1, fsc2, (unsigned long long)pa1, (unsigned long long)pa), failures++;
+        if (after.dtlb_fills - before.dtlb_fills != 1 || after.dtlb_hits - before.dtlb_hits < 1)
+            printf("  FAIL device TLB counters: fills %llu hits %llu\n",
+                   (unsigned long long)(after.dtlb_fills - before.dtlb_fills), (unsigned long long)(after.dtlb_hits - before.dtlb_hits)), failures++;
+        *leaf = 0x40008000ull | PAGE | AF | AP(2); /* EL1 read-only now */
+        uint64_t pa2 = 0;
+        uint32_t fsc3 = hv_mmu_access(&cpu10, va + 0x40, HV_ACC_WRITE, 1, &pa2);
+        uint32_t fsc4 = hv_mmu_access(&cpu10, va + 0x40, HV_ACC_READ, 1, &pa2);
+        checks += 3;
+        if (fsc3 != HV_FSC_PERMISSION(3)) printf("  FAIL device TLB leaf change: write fsc %x\n", fsc3), failures++;
+        if (fsc4 != 0 || pa2 != 0x40008040) printf("  FAIL device TLB leaf change: read fsc %x pa %llx\n", fsc4, (unsigned long long)pa2), failures++;
+        hv_tlb_flush_va_page(&cpu10, va, -1);
+        int anyvalid = 0;
+        for (int i = 0; i < HV_DEV_TLB_ENTRIES; i++)
+            if (__atomic_load_n(&cpu10.pc_state->dev_tlb[i].valid, __ATOMIC_RELAXED)) anyvalid = 1;
+        checks++;
+        if (anyvalid) printf("  FAIL device TLB entry survived its page TLBI\n"), failures++;
+        m.stats_interval = si;
+    }
+
+    /* A TTBR1 table change without TCR.A1 (the kernel's first boot second rewrites it ~14K times a
+       second): only the kernel half's TLB entries, walks and branch targets go; the user half's stay. */
+    {
+        static HvCpu cpu8;
+        hv_cpu_reset_index(&cpu8, &m, 1);
+        cpu8.wc_armed = 1;
+        uint64_t r0 = alloc_table(), r1 = alloc_table();
+        cpu8.ttbr0_el1 = r0 | 0x1eull << 48;
+        cpu8.ttbr1_el1 = r1;
+        cpu8.mair_el1 = 0x00ff;
+        cpu8.tcr_el1 = 16 | 2u << 14 | 25u << 16 | 1u << 30 | 5ull << 32 | 1ull << 37;
+        cpu8.sctlr_el1 |= 1;
+        const uint64_t vu = 0x700000000ull, vk = 0xffffffc050000000ull;
+        map(r0, 14, 48, vu, 3, 0xA0000000ull | PAGE | AF | AP(1), 0);
+        map(r1, 14, 39, vk, 3, 0xA0000000ull | PAGE | AF | AP(1), 0);
+        int wc_on = hv_wc_on;
+        hv_wc_on = 1;
+        uint64_t pa;
+        hv_mmu_access(&cpu8, vu + 0x20, HV_ACC_READ, 1, &pa);
+        hv_mmu_access(&cpu8, vk + 0x20, HV_ACC_READ, 1, &pa);
+        HvTlbEntry *eu = hv_tlb_ent(&cpu8, (uint32_t)(vu >> HV_TLB_PAGE_BITS) & (HV_TLB_SIZE - 1), 1);
+        HvTlbEntry *ek = hv_tlb_ent(&cpu8, (uint32_t)(vk >> HV_TLB_PAGE_BITS) & (HV_TLB_SIZE - 1), 1);
+        checks += 3;
+        if (eu->read_tag == HV_TLB_INVALID || ek->read_tag == HV_TLB_INVALID || cpu8.nuser_fills != 1 || cpu8.nkernel_fills != 1)
+            printf("  FAIL kernel flush setup: user %llx kernel %llx fills %u/%u\n",
+                   (unsigned long long)eu->read_tag, (unsigned long long)ek->read_tag, cpu8.nuser_fills, cpu8.nkernel_fills), failures++;
+        uint64_t salt0 = cpu8.ijc_salt[0], salt1 = cpu8.ijc_salt[1];
+        uint32_t gen0 = cpu8.wc_gen[0], gen1 = cpu8.wc_gen[1];
+        hv_tlb_flush_kernel(&cpu8);
+        checks += 5;
+        if (eu->read_tag == HV_TLB_INVALID) printf("  FAIL kernel flush dropped a user TLB entry\n"), failures++;
+        if (ek->read_tag != HV_TLB_INVALID) printf("  FAIL kernel flush kept a kernel TLB entry\n"), failures++;
+        if (cpu8.nuser_fills != 1 || cpu8.nkernel_fills != 0)
+            printf("  FAIL kernel flush changed the fill logs (%u/%u)\n", cpu8.nuser_fills, cpu8.nkernel_fills), failures++;
+        if (cpu8.wc_gen[0] != gen0 || cpu8.wc_gen[1] == gen1)
+            printf("  FAIL kernel flush dropped the wrong walk-cache half (%u/%u -> %u/%u)\n", gen0, gen1, cpu8.wc_gen[0], cpu8.wc_gen[1]), failures++;
+        if (cpu8.ijc_salt[0] != salt0 || cpu8.ijc_salt[1] == salt1)
+            printf("  FAIL kernel flush changed the user branch salt or kept the kernel one\n"), failures++;
+        m.stats_interval = 1000000;
+        HvStats before, after;
+        hv_stats_total(&m, &before);
+        expect("kernel flush: user walk stays cached", &cpu8, vu + 0x20, HV_ACC_READ, 1, 0xA0000020, 0);
+        expect("kernel flush: kernel walk is cached again", &cpu8, vk + 0x20, HV_ACC_READ, 1, 0xA0000020, 0);
+        hv_stats_total(&m, &after);
+        m.stats_interval = 0;
+        checks++;
+        if (after.wc_hits - before.wc_hits != 1 || after.wc_misses - before.wc_misses != 1)
+            printf("  FAIL kernel flush walk cache: %llu hits, %llu misses, expected 1 and 1\n",
+                   (unsigned long long)(after.wc_hits - before.wc_hits), (unsigned long long)(after.wc_misses - before.wc_misses)), failures++;
+        /* An overflowed kernel fill log falls back to scanning the tables, still keeping the user half. */
+        hv_mmu_access(&cpu8, vk + 0x20, HV_ACC_READ, 1, &pa);
+        cpu8.nkernel_fills = HV_KERNEL_FILLS + 1;
+        hv_tlb_flush_kernel(&cpu8);
+        checks += 3;
+        if (ek->read_tag != HV_TLB_INVALID) printf("  FAIL kernel flush scan kept a kernel TLB entry\n"), failures++;
+        if (eu->read_tag == HV_TLB_INVALID) printf("  FAIL kernel flush scan dropped a user TLB entry\n"), failures++;
+        if (cpu8.nkernel_fills != 0 || cpu8.nuser_fills != 1)
+            printf("  FAIL kernel flush scan changed the fill logs (%u/%u)\n", cpu8.nuser_fills, cpu8.nkernel_fills), failures++;
+        hv_wc_on = wc_on;
+    }
+
     /* HV_SWITCH_FLUSH=2's check: every entry the CPU holds is walked again in its own space, the live TLB's
        included, and what the tables no longer say counts. Its window (walk_seq odd) covers all of it, so no
        remote TLBI acts on a half-walked TLB: a drop arriving meanwhile is left to this CPU. Afterwards the
@@ -1420,6 +1825,95 @@ int main(void) {
         checks++;
         if (hv_iboot_stage1_patch(iboot, 0x80000000ull, 0x70000000ull))
             printf("  FAIL iBootStage1 patch matched another build\n"), failures++;
+
+        /* iBootStage2 replaces Stage1 at the same base and repeats the check somewhere in
+           its own image: the page scanner patches the LSR/CBZ pair wherever it sits. */
+        static const uint8_t sig2[8] = {0x08, 0xfc, 0x5f, 0xd3, 0xa8, 0x06, 0x00, 0xb4};
+        uint8_t *check = iboot + 0x4000 + 0x124;
+        memcpy(iboot + 0x6c000 + 0x300, "mBoot-20457.61.4", 16);
+        memcpy(check, sig2, sizeof sig2);
+        checks++;
+        if (hv_iboot_patch_low_ram_page(iboot, 0x80000000ull, 0x70000000ull, 0x70004000ull) != 1)
+            printf("  FAIL iBootStage2 page patch did not match the check\n"), failures++;
+        uint32_t got = 0;
+        memcpy(&got, check + 4, sizeof got);
+        checks++;
+        if (got != 0xd503201fu)
+            printf("  FAIL iBootStage2 page patch left the branch as %08x\n", got), failures++;
+        checks++;
+        if (hv_iboot_patch_low_ram_page(iboot, 0x80000000ull, 0x70000000ull, 0x70004000ull))
+            printf("  FAIL iBootStage2 page patch matched twice\n"), failures++;
+        checks++;
+        if (hv_iboot_patch_low_ram_page(iboot, 0xc0000000ull, 0x70000000ull, 0x70004000ull))
+            printf("  FAIL iBootStage2 page patch touched a 3 GB guest\n"), failures++;
+        /* Sequoia's iBoot (iBoot-11881) boots at 2 GB already and is not patched. */
+        memcpy(iboot + 0x6c000 + 0x300, "iBoot-11881.140.96", 18);
+        memcpy(check, sig2, sizeof sig2);
+        checks++;
+        if (hv_iboot_patch_low_ram_page(iboot, 0x80000000ull, 0x70000000ull, 0x70004000ull))
+            printf("  FAIL iBoot page patch touched Sequoia's iBoot\n"), failures++;
+        memcpy(iboot + 0x6c000 + 0x300, "mBoot-20457.61.4", 16);
+        memcpy(check, sig2, sizeof sig2);
+
+        /* macOS 27.3's iBootStage2 also panics at 2 GB in its region allocator
+           (iBoot Panic 12fee2c9d9c358a:703): the page scanner moves the free span to
+           [0xD1400000, 0xE0A00000) and cuts the kernelcache reservation from 480 MB to
+           128 MB. The stage's check and kernelcache request share a page; the free-span
+           init is on another page. Each sequence is matched by its exact instructions. */
+        static const uint32_t free_init[3] = {0x52ae1408u, 0x8b080261u, 0x52bd1520u};
+        static const uint32_t free_new[3] = {0x52ae1408u, 0x8b080261u, 0x52ba2800u};
+        static const uint32_t kcache_init[3] = {0x52803f40u, 0x52a3c001u, 0xd2800002u};
+        static const uint32_t kcache_new[3] = {0x52803f40u, 0x52a10001u, 0xd2800002u};
+        uint8_t *kc0 = iboot + 0x4000 + 0x200;
+        uint8_t *fr = iboot + 0x8000 + 0x100;
+        uint8_t *kc = iboot + 0x8000 + 0x200;
+        memcpy(kc0, kcache_init, sizeof kcache_init);
+        checks++;
+        if (hv_iboot_patch_low_ram_page(iboot, 0x80000000ull, 0x70000000ull, 0x70004000ull) != 2)
+            printf("  FAIL iBootStage2 page patch did not patch the check and kernelcache reservation\n"), failures++;
+        checks++;
+        if (memcmp(kc0, kcache_new, sizeof kcache_new) != 0)
+            printf("  FAIL iBootStage2 page patch left the kernelcache reservation wrong\n"), failures++;
+        checks++;
+        if (hv_iboot_patch_low_ram_page(iboot, 0x80000000ull, 0x70000000ull, 0x70004000ull))
+            printf("  FAIL iBootStage2 check/kernelcache patch matched twice\n"), failures++;
+        memset(kc0, 0, sizeof kcache_init);
+        memcpy(check, sig2, sizeof sig2);
+        memcpy(kc, kcache_init, sizeof kcache_init);
+        memcpy(fr, free_init, sizeof free_init);
+        checks++;
+        if (hv_iboot_patch_low_ram_page(iboot, 0x80000000ull, 0x70000000ull, 0x70008000ull) != 2)
+            printf("  FAIL iBootStage2 allocator patch did not patch the free span and kernelcache reservation\n"), failures++;
+        checks++;
+        if (memcmp(fr, free_new, sizeof free_new) != 0)
+            printf("  FAIL iBootStage2 free-span patch left the wrong span\n"), failures++;
+        checks++;
+        if (memcmp(kc, kcache_new, sizeof kcache_new) != 0)
+            printf("  FAIL iBootStage2 allocator patch left the kernelcache reservation wrong\n"), failures++;
+        checks++;
+        if (hv_iboot_patch_low_ram_page(iboot, 0x80000000ull, 0x70000000ull, 0x70008000ull))
+            printf("  FAIL iBootStage2 allocator patch matched twice\n"), failures++;
+        memcpy(fr, free_init, sizeof free_init);
+        memcpy(kc, kcache_init, sizeof kcache_init);
+        checks++;
+        if (hv_iboot_patch_low_ram_page(iboot, 0xc0000000ull, 0x70000000ull, 0x70008000ull))
+            printf("  FAIL iBootStage2 allocator patch touched a 3 GB guest\n"), failures++;
+        checks++;
+        if (memcmp(fr, free_init, sizeof free_init) != 0 || memcmp(kc, kcache_init, sizeof kcache_init) != 0)
+            printf("  FAIL iBootStage2 allocator patch changed a 3 GB guest's bytes\n"), failures++;
+        /* Sequoia's iBoot gets neither allocator patch either. */
+        memcpy(iboot + 0x6c000 + 0x300, "iBoot-11881.140.96", 18);
+        memcpy(fr, free_init, sizeof free_init);
+        memcpy(kc, kcache_init, sizeof kcache_init);
+        checks++;
+        if (hv_iboot_patch_low_ram_page(iboot, 0x80000000ull, 0x70000000ull, 0x70008000ull))
+            printf("  FAIL iBootStage2 allocator patch touched Sequoia's iBoot\n"), failures++;
+        checks++;
+        if (memcmp(fr, free_init, sizeof free_init) != 0 || memcmp(kc, kcache_init, sizeof kcache_init) != 0)
+            printf("  FAIL iBootStage2 allocator patch changed Sequoia's iBoot bytes\n"), failures++;
+        memcpy(iboot + 0x6c000 + 0x300, "mBoot-20457.61.4", 16);
+        memset(fr, 0, sizeof free_init);
+        memset(kc, 0, sizeof kcache_init);
     }
 
     printf("%d checks, %d failures\n", checks, failures);

@@ -41,9 +41,18 @@
 #define CPU_SLOTS_BASE 0x598
 #define CPU_TARGETS_BASE 0x5a0
 #define CPU_JIT_BASE 0x5b0
+#define CPU_MEMSLOW 0x518
 #define CPU_IJC_EXIT_THUNK 0x5b8
 #define CPU_IJC_RAW_THUNK 0x5c0
 #define IJC_BITS 18
+#define IJC_WAYS 8
+/* A set is IJC_WAYS {tag, code} pairs (128 bytes): its hash field is the low IJC_SET_BITS of
+   (tag ^ tag >> 16 ^ tag >> 46) >> 2, as hv_ijc_set computes it, and its byte offset the field
+   shifted by IJC_SET_SHIFT. The xjump thunk below used the old two-way layout (17 bits, lsl #5)
+   after the cache went to eight ways in 32768 sets: every lookup it made was at the wrong set,
+   missed, and resolved through hv_ijc_resolve. */
+#define IJC_SET_BITS (IJC_BITS - 3)
+#define IJC_SET_SHIFT 7
 
     .text
     .p2align 2
@@ -51,6 +60,7 @@
     .globl _hv_exit
     .globl _hv_helper_entry
     .globl _hv_helper_thunk
+    .globl _hv_memslow_thunk
     .globl _hv_chain_thunk
     .globl _hv_ijc_thunk
     .globl _hv_ijc_exit_thunk
@@ -295,6 +305,98 @@ _hv_helper_thunk:
     mov x0, x6
     b _hv_helper_entry
 
+// hv_memslow_thunk: the shared TLB-miss slow path. The cold stub sets x6 = the guest access address
+// and x7 = its descriptor (two 8-byte pool entries, patched at placement), and branches here with
+// x30 still the guest's (BR, so guest x30 is live and saved here). Descriptor entry 0 holds the
+// guest PC (low 48 bits), the helper op HV_OP_MEM in bits 48..51, hv_tlb_refill's flags in bits
+// 52..57 and the join-minus-retry distance in words in bits 58..63; entry 1 holds the retry offset
+// from m->jit.base in its low 32 bits (written by placement) and the guest instruction in its high
+// 32 bits. The light refill is tried first; if it fills the TLB this jumps straight to the retry
+// site, else it calls hv_helper (which may resume a different block through helper_ret) and jumps
+// to the join site. Host x6/x7/x15 are scratch; spill[0..2] are free in a slow path.
+    .globl _hv_memslow_thunk
+    .p2align 2
+_hv_memslow_thunk:
+    str x30, [x28, #240]         // save guest x30
+    str x6, [x28, #0x128]        // spill[2] = the access address
+    ldr x15, [x7]
+    str x15, [x28, #0x118]       // spill[0] = descriptor entry 0
+    ldr x15, [x7, #8]
+    str x15, [x28, #0x120]       // spill[1] = descriptor entry 1 (retry offset | insn << 32)
+    stp x0, x1, [x28]
+    stp x2, x3, [x28, #16]
+    stp x4, x5, [x28, #32]
+    stp x8, x9, [x28, #64]
+    stp x10, x11, [x28, #80]
+    stp x12, x13, [x28, #96]
+    str x14, [x28, #112]
+    stp x16, x17, [x28, #128]
+    mrs x15, nzcv
+    str x15, [x28, #CPU_NZCV]
+    mov x15, sp
+    str x15, [x28, #CPU_SP]
+    ldr x15, [x28, #CPU_HOST_SP]
+    mov sp, x15
+    ldr x15, [x28, #0x118]
+    ubfx x2, x15, #52, #6        // hv_tlb_refill flags
+    ldr x1, [x28, #0x128]        // guest address
+    mov x0, x28
+    bl _hv_tlb_refill
+    mov x7, x0                   // 0: filled; nonzero: let the helper emulate it
+    ldr x15, [x28, #CPU_SP]
+    mov sp, x15
+    ldr x15, [x28, #CPU_NZCV]
+    msr nzcv, x15
+    ldp x0, x1, [x28]
+    ldp x2, x3, [x28, #16]
+    ldp x4, x5, [x28, #32]
+    ldp x8, x9, [x28, #64]
+    ldp x10, x11, [x28, #80]
+    ldp x12, x13, [x28, #96]
+    ldr x14, [x28, #112]
+    ldp x16, x17, [x28, #128]
+    ldr x30, [x28, #240]
+    cbnz x7, Lmemslow_helper
+    ldr x15, [x28, #CPU_JIT_BASE]
+    ldr w6, [x28, #0x120]        // retry offset in words from jit.base
+    add x6, x15, w6, uxtw #2
+    br x6
+Lmemslow_helper:
+    // Full helper path: guest x0/x1 were restored above; save everything and call hv_helper.
+    stp x0, x1, [x28]
+    SAVE_X2_X29
+    mov x15, sp
+    str x15, [x28, #CPU_SP]
+    ldr x15, [x28, #CPU_HOST_SP]
+    mov sp, x15
+    SAVE_FLAGS_FP
+    ldr x1, [x28, #0x118]        // packed helper record (pc | HV_OP_MEM << 48)
+    ldr x15, [x28, #0x120]
+    lsr x2, x15, #32             // guest instruction
+    ldr x3, [x28, #0x128]        // extra = the access address
+    mov x0, x28
+    str xzr, [x28, #CPU_HELPER_RET] // 0: continue at join unless fast_resume names a block
+    bl _hv_helper
+    cbnz w0, Lrestore_host
+    ldr x15, [x28, #CPU_HELPER_RET]
+    LOAD_FLAGS_FP
+    LOAD_X1_X30
+    ldr x0, [x28, #CPU_SP]
+    mov sp, x0
+    ldr x0, [x28]
+    cbnz x15, Lmemslow_block
+    ldr x6, [x28, #CPU_JIT_BASE]
+    ldr w7, [x28, #0x120]        // retry offset in words
+    ubfx x7, x7, #0, #30
+    ldr x15, [x28, #0x118]
+    ubfx x15, x15, #58, #6       // distance to the join site
+    add x7, x7, x15
+    add x6, x6, x7, lsl #2
+    br x6
+Lmemslow_block:
+    isb                          // the next block may be one another CPU just wrote
+    br x15
+
 // hv_chain_thunk: a chainable exit's slow side. x7 is the stub's 32-bit slot number and the
 // stub has saved guest x30 at [x28, #240]. Follows the slot when chained beyond the stub's B
 // (out of range), else leaves for the dispatcher, naming the slot (last_stub) unless an exit
@@ -358,16 +460,29 @@ _hv_ijc_raw_thunk:
 // the host register at a block's branch.
 // Resolution goes through hv_ijc_resolve: its code jumps straight to the target block, or on a miss
 // exits to the dispatcher with pc = target VA and miss_site = the site's PC. No caller return.
+// A way of the indirect-branch cache's set beyond way 0 (which translated code checked):
+// x6 is the set, x15 the tag; a hit returns the block code in x7 with guest x30 restored.
+.macro IJC_CHECK_WAY off
+    ldr x7, [x6, #\off]
+    eor x7, x7, x15
+    cbnz x7, .Lijc_next\@
+    ldr x7, [x6, #(\off + 8)]
+    ldr x30, [x28, #240]
+    br x7
+.Lijc_next\@:
+.endm
+
 _hv_ijc_thunk:
     cbz x6, Lijc_raw
     sub x7, x6, #1
     cbz x7, Lijc_exit_only
-    ldr x7, [x6, #16]
-    eor x7, x7, x15
-    cbnz x7, Lijc_tag_miss
-    ldr x6, [x6, #24]
-    ldr x30, [x28, #240]
-    br x6
+    IJC_CHECK_WAY 16
+    IJC_CHECK_WAY 32
+    IJC_CHECK_WAY 48
+    IJC_CHECK_WAY 64
+    IJC_CHECK_WAY 80
+    IJC_CHECK_WAY 96
+    IJC_CHECK_WAY 112
 Lijc_tag_miss:
     ldr x7, [x30]
     lsr x7, x7, #48
@@ -376,11 +491,13 @@ Lijc_tag_miss:
     add x7, x7, x28
     ldr x7, [x7, #CPU_IJC_SALT]
     eor x7, x15, x7
+    mov w6, #0                    // a cache-lookup miss (not a raw return lookup)
     b Lijc_resolve
 Lijc_raw:
     ldr w7, [x28, #CPU_EXIT_REQ]
     cbnz w7, Lijc_exit_only
     mov x7, x15
+    mov w6, #1                    // raw-VA mode: a return table miss or a direct branch
 Lijc_resolve:
     str x30, [x28, #CPU_REFILL_RET]
     str x7, [x28, #0x130]   // spill[3]: free at a block's end, where these lookups are
@@ -403,6 +520,7 @@ Lijc_resolve:
     ldr x15, [x28, #CPU_REFILL_RET]
     ldr x2, [x15]
     lsr x2, x2, #48
+    mov w3, w6                    // raw mode flag, after guest x3 was saved above
     bl _hv_ijc_resolve
     mov x6, x0
     ldr x0, [x28, #CPU_SP]
@@ -462,18 +580,30 @@ _hv_xjump_thunk:
     eor x7, x15, x7               // the tag
     eor x15, x7, x7, lsr #16
     eor x15, x15, x7, lsr #46
-    ubfx x15, x15, #2, #(IJC_BITS - 1)
-    add x6, x6, x15, lsl #5       // the set: two entries
+    ubfx x15, x15, #2, #IJC_SET_BITS
+    add x6, x6, x15, lsl #IJC_SET_SHIFT   // the set: eight ways
     ldr x15, [x6]
     eor x15, x15, x7
     cbnz x15, 6f
     ldr x6, [x6, #8]
     br x6
-6:  ldr x15, [x6, #16]
+6:  // the other ways of the set: x15 is the tag compare's scratch
+    .macro XJ_CHECK_WAY off
+    ldr x15, [x6, #\off]
     eor x15, x15, x7
-    cbnz x15, 1f
-    ldr x6, [x6, #24]
+    cbnz x15, .Lxj_next\@
+    ldr x6, [x6, #(\off + 8)]
     br x6
+.Lxj_next\@:
+    .endm
+    XJ_CHECK_WAY 16
+    XJ_CHECK_WAY 32
+    XJ_CHECK_WAY 48
+    XJ_CHECK_WAY 64
+    XJ_CHECK_WAY 80
+    XJ_CHECK_WAY 96
+    XJ_CHECK_WAY 112
+    .purgem XJ_CHECK_WAY
 1:  // a miss: as hv_ijc_thunk, then leave if the block is not made yet
     ldr x7, [x28, #CPU_REFILL_RET]
     str x30, [x28, #240]
@@ -497,6 +627,7 @@ _hv_xjump_thunk:
     and w2, w2, #0x3f
     lsl x1, x1, #16
     asr x1, x1, #16
+    mov w3, #0                    // a cache-lookup miss
     bl _hv_ijc_resolve
     mov x6, x0
     ldr x0, [x28, #CPU_SP]

@@ -35,6 +35,21 @@ enum Device {
         return screen.fixedCoordinateSpace.bounds.size
     }()
 
+    /// Whether this device is held sideways right now: what the Mac's first screen is set
+    /// from before the session's own layout has a size to read. The session follows its
+    /// geometry after that.
+    static var hostLandscape: Bool {
+        let scenes = UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }
+        if let scene = scenes.first(where: { $0.activationState == .foregroundActive }) ?? scenes.first {
+            switch scene.interfaceOrientation {
+            case .landscapeLeft, .landscapeRight: return true
+            case .portrait, .portraitUpsideDown: return false
+            default: break
+            }
+        }
+        return UIScreen.main.bounds.width > UIScreen.main.bounds.height
+    }
+
     /// A Mac's screen that fills this device on its side: 1920 wide, as tall as the shape asks. iPads and
     /// squarer phones (iPhone Duo, about 1.46:1) would get bars above and below at 16:9. Phones wider
     /// than 16:9 come out at 1920×1080, as before.
@@ -86,13 +101,14 @@ enum Device {
     /// The choices for a Mac's memory, in GB.
     static let memoryChoices = 1...16
 
-    /// The least memory a macOS release boots with, in GB. macOS 27's iBootStage1 (mBoot-20457)
-    /// asserts usable RAM is at least 2 GB and panics at 2 GB or less before its first banner
+    /// The least memory a macOS release boots with, in GB. macOS 27's iBootStage1/2 (mBoot-20457)
+    /// assert usable RAM is at least 2 GB and panic at 2 GB or less before their banners
     /// (MacStadium, 2026: "macOS 27 VMs need more than 2 GB of RAM to boot"); 15.x and 26.x boot
-    /// at 2 GB and below. The engine patches that assert in the known mBoot-20457 image
-    /// (`hv_iboot_stage1_patch` in core/machine.c, called by core/dispatch.c before the check's
-    /// block is translated), so 2 GB is the floor the app offers again; without the patch
-    /// (HV_IBOOT_PATCH=0) 3 GB clears the check.
+    /// at 2 GB and below. The engine patches those asserts and Stage2's region-allocator bounds
+    /// and kernelcache reserve for 2 GB (`hv_iboot_stage1_patch` and
+    /// `hv_iboot_patch_low_ram_page` in core/machine.c, called by core/dispatch.c before the
+    /// patched pages are translated), so 2 GB is the floor the app offers again; without the
+    /// patch (HV_IBOOT_PATCH=0) only 3 GB clears the checks.
     private static func majorVersion(ofOS osName: String?) -> Int? {
         guard let os = osName, let r = os.range(of: #"\d+\.\d+"#, options: .regularExpression) else { return nil }
         return Int(os[r].prefix(while: { $0.isNumber }))

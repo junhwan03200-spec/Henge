@@ -42,6 +42,10 @@ void hv_mmu_walk(HvCpu *cpu, uint64_t va, HvAccess acc, int el, HvWalk *out);
 
 void hv_tlb_flush(HvCpu *cpu);
 void hv_tlb_flush_va(HvCpu *cpu, uint64_t va);
+/* The kernel half's TLB entries, walks and branch targets only: a TTBR1 table change whose ASID
+   field (only used with TCR.A1) did not change leaves every TTBR0 mapping and process's cached
+   targets as they were. */
+void hv_tlb_flush_kernel(HvCpu *cpu);
 /* The user half's TLB entries only: the walk cache's walks are the caller's, by the space it
    names (hv_wc_drop_asid, or hv_tlb_switch_user with no stash to keep them). */
 void hv_tlb_flush_user(HvCpu *cpu);
@@ -69,11 +73,21 @@ void hv_tlb_stash_drop(HvCpu *cpu, int asid); /* asid -1: all */
 void hv_tlb_stash_drop_range(HvCpu *cpu, uint64_t va, uint64_t npages, int asid);
 /* Empty the indirect-branch cache for all user (0) or for kernel (1) VAs. */
 void hv_ijc_reset(HvCpu *cpu, int kernel);
-/* The indirect-branch cache slot of a tag (VA ^ salt); translated code computes the same. */
-/* The cache is two-way: a tag's set is two entries, this one (way 0, the one
-   filled last) and the next. */
-static inline uint32_t hv_ijc_index(uint64_t tag) {
-    return (uint32_t)(((tag ^ tag >> 16 ^ tag >> 46) >> 2) & ((1u << (HV_IJC_BITS - 1)) - 1)) << 1;
+/* The indirect-branch cache's set of a tag (VA ^ salt); translated code computes the same
+   hash and shifts it by HV_IJC_SET_SHIFT to the set's byte offset. */
+static inline uint32_t hv_ijc_set(uint64_t tag) {
+    return (uint32_t)(((tag ^ tag >> 16 ^ tag >> 46) >> 2) & ((1u << HV_IJC_SET_BITS) - 1));
+}
+/* The set's first {tag, code} pair: HV_IJC_WAYS of them, way 0 the one translated code checks. */
+static inline uint64_t *hv_ijc_set_ptr(uint64_t *table, uint64_t tag) {
+    return table + (size_t)hv_ijc_set(tag) * HV_IJC_SET_U64S;
+}
+/* Find a cached target in a set, way 0 first; returns its {tag, code} pair or NULL. */
+static inline uint64_t *hv_ijc_lookup(uint64_t *table, uint64_t tag) {
+    uint64_t *set = hv_ijc_set_ptr(table, tag);
+    for (int w = 0; w < HV_IJC_WAYS; w++)
+        if (set[2 * w] == tag) return &set[2 * w];
+    return NULL;
 }
 static inline uint32_t hv_ijc_key(uint64_t va, uint64_t salt) {
     return (uint32_t)(((va >> 14) * 0x9e3779b97f4a7c15ull ^ (salt >> 48) * 0xc2b2ae3d27d4eb4full) >> 44);
@@ -94,7 +108,7 @@ int hv_tlb_group_refill(HvCpu *cpu, uint64_t va, uint32_t params);
 struct HvBlock;
 void hv_ijc_fill(HvCpu *cpu, struct HvBlock *b);
 int hv_ijc_fill_checked(HvCpu *cpu, struct HvBlock *b); /* only if the TLB still maps it (0: not cached) */
-void *hv_ijc_resolve(HvCpu *cpu, uint64_t va, uint32_t flags);
+void *hv_ijc_resolve(HvCpu *cpu, uint64_t va, uint32_t flags, int raw);
 /* Another CPU's TLBI of one page: drop target's entries for it from here. 1 if
    that is enough (no page walk of target's raced it), 0 if target must do it
    itself and be waited for. Its branch cache is still target's own business. */
@@ -105,7 +119,8 @@ int hv_tlbi_drop_remote_va(HvCpu *target, uint64_t va, int asid);       /* just 
 int hv_tlbi_drop_remote_range(HvCpu *target, uint64_t va, uint64_t npages, int asid);
 void hv_ijc_drop_range(HvCpu *cpu, uint64_t va, uint64_t len, int asid);
 void hv_ucode_add(HvCpu *cpu, uint64_t va); /* a user target was cached in this page (current address space) */
-void hv_tlb_protect_code(HvCpu *cpu, const uint8_t *host_page);
+struct HvPageSmc; /* HvRam's per-page HV_SMC_FINE word pair (machine.h) */
+void hv_tlb_protect_code(HvCpu *cpu, const uint8_t *host_page, struct HvPageSmc *word); /* a whole TLB scan */
 void hv_tlb_protect_code_page(HvCpu *cpu, struct HvRam *ram, uint64_t pg); /* the same, through the page's write hints */
 
 /* Translates for a C access of `len` bytes that stays inside one 16 KB page,

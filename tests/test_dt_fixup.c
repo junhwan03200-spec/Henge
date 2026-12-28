@@ -11,10 +11,10 @@
 static int failures;
 #define CHECK(cond) do { if (!(cond)) { fprintf(stderr, "FAIL %s:%d: %s\n", __FILE__, __LINE__, #cond); failures++; } } while (0)
 
-/* The root's rom insert waits for iBoot's finalize, so it lands after the guest's kernel has
-   the tree: it is off unless HV_DT_INSERTS asks for it (host/dt_fixup.c, rom_insert). The
-   tests that check the rom turn the knob on, and off again: a real boot's default is off.
-   The /product display identity insert runs without the knob, as it always did. */
+/* The root's rom insert waits for iBoot's finalize: it is off unless HV_DT_INSERTS asks for it
+   (host/dt_fixup.c, rom_insert). The tests that check the rom turn the knob on, and off again:
+   a real boot's default is off. The /product display identity insert runs without the knob, as
+   it always did, and both are finalized before XNU starts by hv_dt_fixup_kernel_entry. */
 static void inserts_on(void) { setenv("HV_DT_INSERTS", "1", 1); }
 static void inserts_off(void) { unsetenv("HV_DT_INSERTS"); }
 
@@ -1390,6 +1390,61 @@ static void test_display_corner(void) {
     if (second) CHECK(le32t(second + 36) == 0);
 }
 
+/* Once boot_args names the final tree, the whole-RAM product-name anchor must not run and
+   rewrite a template copy: on the ≤3 GB boots the sliced scan reached iBoot's ADT at
+   +40e00000 while the kernel was starting its CPUs, and the boot stalled there; on 4 GB
+   boot_args arrived before the string phase, which was skipped. */
+static void test_string_anchor_skipped_once_final_held(void) {
+    static const uint8_t mac[6] = {0x02, 0x48, 0x56, 0x4d, 0x00, 0x01};
+    HvPlatformId id;
+    hv_platform_from_ecid(&id, 0x6165, mac, NULL);
+    uint64_t size = 4 << 20, final_off = 0x10000, copy_off = 0x80004; /* copy is neither page nor 16-byte aligned */
+    uint8_t *ram = calloc(1, size);
+    CHECK(ram != NULL);
+    if (!ram) return;
+    /* A final tree boot_args names, with the stock name and a serial-number. */
+    build_tree_adt();
+    uint64_t flen = apos;
+    memcpy(ram + final_off, adt, flen);
+    /* A copy with /product and /arm-io, the stock product-name, and no serial-number: only
+       the string anchor can find it. */
+    apos = 0;
+    memset(adt, 0, sizeof adt);
+    a_u32(1);
+    a_u32(2);
+    a_prop("model", "VirtualMac2,1\0", 14);
+    a_u32(2);
+    a_u32(0);
+    a_prop("name", "product\0", 8);
+    a_prop("product-name", "Apple Virtual Machine 1\0", 24);
+    a_u32(2);
+    a_u32(0);
+    a_prop("name", "arm-io\0", 7);
+    a_prop("compatible", "arm-io,vmapple1\0", 18);
+    memcpy(ram + copy_off, adt, apos);
+    hv_dt_fixup_set_identity(&id);
+    CHECK(hv_dt_fixup_start(ram, size, 0, "MacBook Air (M2, 2022)", "Mac14,2", NULL, NULL) == 1);
+    CHECK(hv_dt_fixup_tree(final_off, flen) == 1); /* boot_args named the final tree */
+    hv_dt_fixup_poll();
+    CHECK(memmem(ram + final_off, flen, "MacBook Air (M2, 2022)", 23)); /* the named tree is patched */
+    CHECK(memmem(ram + copy_off, apos, "Apple Virtual Machine 1", 24)); /* the string anchor did not run */
+    hv_dt_fixup_stop();
+    free(ram);
+
+    /* Without a named final tree (installer/recovery), the same copy is the string anchor's to patch. */
+    ram = calloc(1, size);
+    CHECK(ram != NULL);
+    if (!ram) return;
+    memcpy(ram + copy_off, adt, apos);
+    hv_dt_fixup_set_identity(&id);
+    CHECK(hv_dt_fixup_start(ram, size, 0, "MacBook Air (M2, 2022)", "Mac14,2", NULL, NULL) == 1);
+    hv_dt_fixup_poll();
+    CHECK(memmem(ram + copy_off, apos, "MacBook Air (M2, 2022)", 23));
+    CHECK(!memmem(ram, size, "Apple Virtual Machine 1", 24));
+    hv_dt_fixup_stop();
+    free(ram);
+}
+
 /* boot_args is read at every poll, not once at the end of a whole-RAM scan pass:
    when it names the final tree, that tree is held and its /product keys inserted in
    the same poll. The 0.3.5 (101) second macOS 27 boot found the tree only after the
@@ -1425,6 +1480,128 @@ static void test_boot_args_holds_and_inserts_at_once(void) {
     uint32_t got = 0;
     memcpy(&got, ram + ba + 104, 4);
     CHECK(got == (uint32_t)(tlen + 120)); /* three 40-byte keys inserted; length republished */
+    hv_dt_fixup_stop();
+    free(ram);
+}
+
+/* XNU fixes DTEnd from boot_args' deviceTreeLength at its first instructions; a tree that
+   grew after that panics in device_tree.c. The kernel-entry hook finishes the tree and
+   republishes the length before any kernel code runs, and freezes growth after it. */
+static void test_kernel_entry_finalizes_and_freezes(void) {
+    uint64_t size = 4 << 20, ba = 0x8000, tree = 0x30000;
+    uint8_t *ram = calloc(1, size);
+    CHECK(ram != NULL);
+    if (!ram) return;
+    build_adt();
+    uint64_t tlen = apos;
+    memcpy(ram + tree, adt, tlen);
+    uint64_t virt = 0xfffffe0000000000ull, v;
+    ram[ba + 0] = 3; ram[ba + 2] = 2;
+    v = virt; memcpy(ram + ba + 8, &v, 8);
+    v = 0; memcpy(ram + ba + 16, &v, 8);
+    v = size; memcpy(ram + ba + 24, &v, 8);
+    v = virt + tree; memcpy(ram + ba + 96, &v, 8);
+    uint32_t l = (uint32_t)tlen;
+    memcpy(ram + ba + 104, &l, 4);
+    CHECK(hv_dt_fixup_start(ram, size, 0, "MacBook Air (M2, 2022)", "Mac14,2", "Apple M2", "J413ap") == 1);
+    hv_dt_fixup_kernel_entry(); /* no poll: the hook finds boot_args and finalizes at once */
+    CHECK(memmem(ram + tree, size - tree, "partially-occluded-display", 26) != NULL);
+    CHECK(memmem(ram + tree, size - tree, "artwork-device-subtype", 23) != NULL);
+    uint32_t got = 0;
+    memcpy(&got, ram + ba + 104, 4);
+    CHECK(got == (uint32_t)(tlen + 120)); /* three 40-byte keys inserted; length republished */
+    hv_dt_fixup_kernel_entry();           /* a second call is a no-op */
+    hv_dt_fixup_poll();                   /* and later polls cannot grow the frozen tree */
+    memcpy(&got, ram + ba + 104, 4);
+    CHECK(got == (uint32_t)(tlen + 120));
+    hv_dt_fixup_stop();
+    free(ram);
+
+    /* A tree held only after kernel entry still gets its identity written in place, but no
+       inserts: growing it would move nodes past the DTEnd XNU already fixed. */
+    ram = calloc(1, size);
+    CHECK(ram != NULL);
+    if (!ram) return;
+    memcpy(ram + tree, adt, tlen);
+    CHECK(hv_dt_fixup_start(ram, size, 0, "MacBook Air (M2, 2022)", "Mac14,2", "Apple M2", "J413ap") == 1);
+    hv_dt_fixup_kernel_entry(); /* no boot_args anywhere: freezes with no final tree yet */
+    CHECK(hv_dt_fixup_tree(tree, tlen) == 1);
+    hv_dt_fixup_poll();
+    CHECK(memmem(ram + tree, tlen, "MacBook Air (M2, 2022)", 23) != NULL); /* in-place identity */
+    CHECK(memmem(ram + tree, tlen, "partially-occluded-display", 26) == NULL); /* no growth after entry */
+    CHECK(memmem(ram + tree, tlen, "artwork-device-subtype", 23) == NULL);
+    hv_dt_fixup_stop();
+    free(ram);
+}
+
+/* The length boot_args publishes is XNU's DTEnd radius: a tree grow publishes a longer one in every
+   boot_args copy naming the tree, while an iBoot-published length already covering the tree is left
+   alone (never shrunk to the walked span). And at kernel entry the final tree's inserts happen
+   before the freeze while another tree copy the scan finds is only patched in place. */
+static void put_boot_args_test(uint8_t *ram, uint64_t ba, uint64_t size, uint64_t virt, uint64_t tree, uint32_t len) {
+    uint64_t v;
+    ram[ba + 0] = 3; ram[ba + 2] = 2;
+    v = virt; memcpy(ram + ba + 8, &v, 8);
+    v = 0; memcpy(ram + ba + 16, &v, 8);
+    v = size; memcpy(ram + ba + 24, &v, 8);
+    v = virt + tree; memcpy(ram + ba + 96, &v, 8);
+    memcpy(ram + ba + 104, &len, 4);
+}
+static void test_final_length_and_kernel_entry_copies(void) {
+    uint64_t size = 4 << 20, ba = 0x8000, ba2 = 0x20000, tree = 0x30000, copy = 0x40000;
+    uint64_t virt = 0xfffffe0000000000ull;
+    uint8_t *ram = calloc(1, size);
+    CHECK(ram != NULL);
+    if (!ram) return;
+    build_adt();
+    uint64_t tlen = apos;
+    memcpy(ram + tree, adt, tlen);
+    memcpy(ram + copy, adt, tlen);
+    put_boot_args_test(ram, ba, size, virt, tree, (uint32_t)tlen);
+    put_boot_args_test(ram, ba2, size, virt, copy, (uint32_t)tlen);
+    CHECK(hv_dt_fixup_start(ram, size, 0, "MacBook Air (M2, 2022)", "Mac14,2", "Apple M2", "J413ap") == 1);
+    hv_dt_fixup_kernel_entry();
+    /* The final tree grew with its three keys; the other copy the scan found stayed its size. */
+    uint32_t got = 0, got2 = 0;
+    memcpy(&got, ram + ba + 104, 4);
+    CHECK(got == (uint32_t)(tlen + 120));
+    CHECK(memmem(ram + tree, tlen + 120, "partially-occluded-display", 26) != NULL);
+    memcpy(&got2, ram + ba2 + 104, 4);
+    CHECK(got2 == (uint32_t)tlen);
+    CHECK(memmem(ram + copy, tlen, "partially-occluded-display", 26) == NULL);
+    hv_dt_fixup_stop();
+    free(ram);
+
+    /* A page-rounded published length larger than the walked span is kept; the hook's inserts fit
+       under it and it stays as iBoot published it, in both copies naming the tree. */
+    ram = calloc(1, size);
+    CHECK(ram != NULL);
+    if (!ram) return;
+    memcpy(ram + tree, adt, tlen);
+    uint32_t pub = (uint32_t)(tlen + 0x2000);
+    put_boot_args_test(ram, ba, size, virt, tree, pub);
+    put_boot_args_test(ram, ba2, size, virt, tree, pub);
+    CHECK(hv_dt_fixup_start(ram, size, 0, "MacBook Air (M2, 2022)", "Mac14,2", "Apple M2", "J413ap") == 1);
+    hv_dt_fixup_kernel_entry();
+    CHECK(memmem(ram + tree, tlen + 120, "artwork-device-subtype", 23) != NULL);
+    memcpy(&got, ram + ba + 104, 4);
+    memcpy(&got2, ram + ba2 + 104, 4);
+    CHECK(got == pub && got2 == pub); /* never shrunk below what iBoot published */
+    hv_dt_fixup_stop();
+    free(ram);
+
+    /* Both copies naming the final tree get the new length when the tree grows past it. */
+    ram = calloc(1, size);
+    CHECK(ram != NULL);
+    if (!ram) return;
+    memcpy(ram + tree, adt, tlen);
+    put_boot_args_test(ram, ba, size, virt, tree, (uint32_t)tlen);
+    put_boot_args_test(ram, ba2, size, virt, tree, (uint32_t)tlen);
+    CHECK(hv_dt_fixup_start(ram, size, 0, "MacBook Air (M2, 2022)", "Mac14,2", "Apple M2", "J413ap") == 1);
+    hv_dt_fixup_kernel_entry();
+    memcpy(&got, ram + ba + 104, 4);
+    memcpy(&got2, ram + ba2 + 104, 4);
+    CHECK(got == (uint32_t)(tlen + 120) && got2 == (uint32_t)(tlen + 120));
     hv_dt_fixup_stop();
     free(ram);
 }
@@ -1487,7 +1664,10 @@ int main(void) {
     test_final_length_keeps_command_line();
     test_display_corner();
     test_boot_args_holds_and_inserts_at_once();
+    test_kernel_entry_finalizes_and_freezes();
+    test_final_length_and_kernel_entry_copies();
     test_growth_slack_starts_at_the_tree_end();
+    test_string_anchor_skipped_once_final_held();
     test_tracked_adt_repatched_after_iboot_write();
     test_adt_by_string();
     test_adt_chosen_over_profile();

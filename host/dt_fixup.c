@@ -14,7 +14,11 @@
    heap), and the exact address boot_args names (DeviceTreeP) — the final blob
    the kernel takes, wherever iBoot put it. Once boot_args names it, that one
    blob is re-patched every millisecond until the caller stops us at the first
-   GPU frame, by which point the kernel has the tree in its registry. */
+   GPU frame, by which point the kernel has the tree in its registry. The
+   dispatcher's kernel-entry hook (hv_dt_fixup_kernel_entry) runs before XNU's
+   first high-VA block, finishes the tree and republishes its length before
+   XNU's DTEnd is fixed, then freezes growth so no later poll can grow the tree
+   past that DTEnd. */
 
 #define STOCK_NAME "Apple Virtual Machine 1"
 #define STOCK_MODEL "VirtualMac2,1"
@@ -67,6 +71,8 @@ static int id_active; /* this machine's identity is in `identity` */
    only by its magic in the scan does not. */
 static int patch_real;
 static _Atomic int active; /* the scan thread reads it; stop() clears it from the guest thread */
+static pthread_mutex_t fixup_lock = PTHREAD_MUTEX_INITIALIZER; /* serializes the scan thread and the kernel-entry hook */
+static int kernel_entered; /* XNU has reached its first high-VA block: the tree may no longer grow (DTEnd is fixed) */
 static _Atomic int scan_busy; /* 1 while the scan thread is inside a pass; stop() waits for it, so the RAM the
                                  thread reads is never freed under it (a guest restart tore the machine down
                                  while the thread still scanned -> SIGSEGV in hv_dt_fixup_poll) */
@@ -95,8 +101,13 @@ static uint64_t ba_logged_off[3]; /* the boot_args copies already said in the lo
 static uint32_t ba_logged_len[3];
 static uint64_t final_span; /* the held ADT's walked size; a short slot can grow it */
 static uint64_t final_pub_len; /* DeviceTree length as boot_args publishes it */
-static uint64_t final_len_off; /* RAM offset of that length field, if boot_args named the tree */
-static int have_final_len_off;
+/* The boot_args deviceTreeLength fields that name the held tree (up to this many copies seen). The
+   length is written back to each one only when the tree grew past what that field publishes: XNU
+   uses it as its DTEnd radius, so shrinking iBoot's page-rounded value buys nothing and risks
+   cutting what the kernel reads. */
+#define FINAL_LEN_OFFS 8
+static uint64_t final_len_offs[FINAL_LEN_OFFS];
+static int n_final_len_offs;
 /* ADTs found by the scan anchors (not boot_args): patched once is not enough, because iBoot
    writes its placeholders (the eight-character serial, the stock target-type) into the buffer
    when it finalizes the tree, after an early patch. Remembered and re-patched every pass. */
@@ -121,19 +132,20 @@ static int grow_final_only;
 static int grow_ok;
 /* Whether the finished tree gains the root's six-byte rom (the second insert;
    the /product display identity is inserted either way, at the first poll
-   after `boot_args` names the tree, as it has been since 30814ab -- the tall
-   menu bar it gives worked). This insert waits for iBoot's finalize
-   (grow_ok, the ready gate), so it lands after iBoot has handed the kernel
-   the tree: in the log of 22:01 `root gains rom` (the root's rom moved every
-   child node by 44 bytes, /chosen among them) was logged, and the kernel's
-   own vmm-present answer at the hook's block turned 0 right after -- the
-   hook took it for not being the handler, stood out of the way, and the
-   guest, answering bare metal, died in Image4's manifest check with
-   "non-sensical crypto hash method" (syspolicyd). So it is off unless
-   HV_DT_INSERTS=1 (or "on") asks for it, set per start in
-   hv_dt_fixup_start. It is belt to braces: the guest's ROM already comes
-   from /chosen's mac-address-ethernet0, which iBoot resolves from the
-   config region vm.c fills with the same NIC address. */
+   after `boot_args` names the tree or in hv_dt_fixup_kernel_entry before XNU
+   reads it -- the tall menu bar it gives worked since 30814ab). This insert
+   waits for iBoot's finalize (grow_ok, the ready gate), so before 41c18ae it
+   could land after the kernel had the tree: in the log of 22:01 `root gains
+   rom` (the root's rom moved every child node by 44 bytes, /chosen among them)
+   was logged, and the kernel's own vmm-present answer at the hook's block
+   turned 0 right after -- the hook took it for not being the handler, stood
+   out of the way, and the guest, answering bare metal, died in Image4's
+   manifest check with "non-sensical crypto hash method" (syspolicyd). So it is
+   off unless HV_DT_INSERTS=1 (or "on") asks for it, set per start in
+   hv_dt_fixup_start. Now the kernel-entry hook inserts it before XNU's first
+   instruction too. It is belt to braces: the guest's ROM already comes from
+   /chosen's mac-address-ethernet0, which iBoot resolves from the config
+   region vm.c fills with the same NIC address. */
 static int rom_insert;
 /* The /product display identity is inserted where the tree carries none of the
    keys -- but only on the finished tree `boot_args` names, which exists after
@@ -142,9 +154,12 @@ static int rom_insert;
    building them. Whether that ever killed a boot is now doubtful (the panic
    those boots died of was the walk cache, mmu.c), but the finished tree is
    still the only place a tail may move that much. Slots the tree already
-   carries are set in place only. The root's rom follows the same rule (see the
-   insert in adt_walk): no tree Apple ships carries one, so where no slot is
-   carried the finished tree gains it, and nowhere else. */
+   carries are set in place only. The insert happens at the latest in
+   hv_dt_fixup_kernel_entry (before XNU runs) and never after it: XNU's DTEnd
+   is then fixed and a grown tree panics in device_tree.c. The root's rom
+   follows the same rule (see the insert in adt_walk): no tree Apple ships
+   carries one, so where no slot is carried the finished tree gains it, and
+   nowhere else. */
 static double property_scan_at; /* find_by_property's throttle, reset for each new machine */
 static double settled_at; /* when the final tree's last syscfg reference was seen resolved */
 
@@ -511,11 +526,13 @@ static uint64_t adt_walk(uint8_t *p, uint64_t avail, int depth, int *changed, in
        tree `boot_args` names (grow_final_only), never on a copy iBoot still
        builds in iBootStage1: patch_final passes final_only=1 and does not wait
        for iBoot's finalize, so this insert runs at the first poll after
-       `boot_args` names the tree, while iBoot still runs -- before the kernel
-       exists, and before the 20 ms wait 41c18ae added around it. That is the
-       timing the tall bar worked at, and the iBootStage1 panic the insert was
-       twice blamed for was the walk cache (mmu.c) and then the guest's RAM size
-       (6cb12d4: b52410ccdddf740:497 is the 2 GB-or-less panic), not this growth. */
+       `boot_args` names the tree or, if no poll catches it first, in
+       hv_dt_fixup_kernel_entry before XNU's first high-VA block; after that
+       patch_final passes final_only=0 because XNU's DTEnd is fixed and a tree
+       grown past it panics in device_tree.c. The iBootStage1 panic the insert
+       was twice blamed for was the walk cache (mmu.c) and then the guest's
+       RAM size (6cb12d4: b52410ccdddf740:497 is the 2 GB-or-less panic), not
+       this growth. */
     if (apply && display_on && parent_is_product && want_display_keys && grow_root && grow_final_only) {
         static const struct { const char *name; unsigned bit; } keys[] = {
             {"partially-occluded-display", HV_DISPLAY_OCCLUDED},
@@ -1002,6 +1019,7 @@ int hv_dt_fixup_start(uint8_t *r, uint64_t size, uint64_t base, const char *prod
     display_corner_pending = 0;
     patch_real = 0;
     active = total_changed = ntracked = have_final = final_adt = diag = identity_logged = 0;
+    kernel_entered = 0;
     cpus_logged = 0;
     /* The identity set for this machine, or none. One shot: a later start does not inherit it. */
     memset(&identity, 0, sizeof identity);
@@ -1015,8 +1033,8 @@ int hv_dt_fixup_start(uint8_t *r, uint64_t size, uint64_t base, const char *prod
     int have_identity = identity.serial[0] || identity.mlb[0] || identity.uuid[0];
     id_active = have_identity ? 1 : 0;
     final_off = final_len = final_span = 0;
-    final_pub_len = final_len_off = 0;
-    have_final_len_off = 0;
+    final_pub_len = 0;
+    n_final_len_offs = 0;
     ntracked_adt = 0;
     grow_root = NULL;
     grow_final_only = 0;
@@ -1257,8 +1275,25 @@ static int adt_unresolved(const uint8_t *p, uint64_t avail, int depth) {
     return 0;
 }
 
-/* Rewrite the held final tree in its own format. */
-static int patch_final(void) {
+/* The largest valid deviceTreeLength any boot_args copy naming the held tree publishes: the length
+   iBoot (or a previous grow) put there. 0 when none was found or none is valid yet. */
+static uint32_t final_published_len(void) {
+    uint32_t best = 0;
+    for (int i = 0; i < n_final_len_offs; i++) {
+        uint64_t o = final_len_offs[i];
+        if (o + 4 > ram_size) continue;
+        uint32_t pub = 0;
+        memcpy(&pub, ram + o, 4);
+        if (pub >= 40 && pub <= (1u << 20) && pub <= ram_size - final_off && pub > best) best = pub;
+    }
+    return best;
+}
+
+/* Rewrite the held final tree in its own format. finalize: called at the kernel's first
+   high-VA block, before XNU reads boot_args; iBoot is certainly finished by then, so the
+   inserts and a grown slot may run even if the tree has not stood settled for 20 ms, and
+   this is the last moment the tree's tail may move. */
+static int patch_final(int finalize) {
     patch_real = 1; /* the final tree is this machine's, named by boot_args */
     if (final_adt) {
         /* Walk it fresh: iBoot may rewrite the tree at finalize (resolving its own
@@ -1276,15 +1311,15 @@ static int patch_final(void) {
            tests hand over settled is moved at once), its tail may move. */
         if (!settled) settled_at = 0;
         else if (!settled_at) settled_at = now();
-        int ready = settled && (!have_final_len_off || now() - settled_at >= 0.02);
+        int have_len = n_final_len_offs > 0;
+        int ready = finalize || (settled && (!have_len || now() - settled_at >= 0.02));
         /* The length boot_args publishes now (iBoot updates it at finalize too): a uint32 at
            +104 (deviceTreeLength), with the first bytes of CommandLine right behind it at
            +108. Reading or writing eight bytes there took CommandLine's first four
            characters for the length's high half. */
-        if (have_final_len_off && final_len_off + 4 <= ram_size) {
-            uint32_t pub = 0;
-            memcpy(&pub, ram + final_len_off, 4);
-            if (pub >= 40 && pub <= (1u << 20) && pub <= ram_size - final_off) {
+        if (have_len) {
+            uint32_t pub = final_published_len();
+            if (pub) {
                 final_pub_len = pub;
                 final_len = pub;
             }
@@ -1301,24 +1336,33 @@ static int patch_final(void) {
         uint64_t bound = walked + slack_after(final_off, walked);
         if (bound > ram_size - final_off) bound = ram_size - final_off;
         if (bound < walked) bound = walked;
-        /* The /product display identity is inserted as soon as boot_args names the tree
-           (final_only=1, no wait: it is the tall bar's own insert, which worked at this
-           timing before 41c18ae). A tree iBoot is still finalizing is otherwise only
-           patched in place: a grown slot or the root's rom would leave iBoot's references
-           pointing at where a property was before the tail moved. Those two wait for the
-           references to be resolved and the tree to have stood settled for a moment
-           (may_grow=ready). */
-        int ch = adt_patch(ram + final_off, bound, bound, &span, 1, ready);
+        /* The inserts run while the tree may still grow: on the held tree at each poll
+           until the kernel is entered, and certainly in hv_dt_fixup_kernel_entry, which
+           runs before XNU's first instruction and freezes the tree. After that only
+           in-place writes are made: a tree that grew past the DTEnd XNU fixed from
+           boot_args' deviceTreeLength panics in device_tree.c ("Device tree pointer
+           outside of device tree region"). A grown slot or the root's rom waits for
+           iBoot's references to be resolved and the tree to stand settled for a moment
+           (may_grow=ready), except at kernel entry where iBoot is known finished. */
+        int ch = adt_patch(ram + final_off, bound, bound, &span, finalize || !kernel_entered,
+                           finalize || (!kernel_entered && ready));
         if (ch < 0) return 0;
         /* A grown tree is longer than the length boot_args published: publish the new length
            there too, or the kernel copies a tree missing its tail. Checked every poll, so a
-           value iBoot wrote from before the move is put right again. */
-        if (have_final_len_off && final_len_off + 4 <= ram_size) {
+           value iBoot wrote from before the move is put right again. A length already at least
+           the tree's span is left as iBoot wrote it (never shrunk). */
+        if (have_len) {
             uint32_t want = span > 0xffffffffu ? 0xffffffffu : (uint32_t)span;
-            uint32_t pub = 0;
-            memcpy(&pub, ram + final_len_off, 4);
-            memcpy(ram + final_len_off, &want, 4);
-            if (pub != want) final_pub_len = span;
+            for (int i = 0; i < n_final_len_offs; i++) {
+                uint64_t o = final_len_offs[i];
+                if (o + 4 > ram_size) continue;
+                uint32_t pub = 0;
+                memcpy(&pub, ram + o, 4);
+                int valid = pub >= 40 && pub <= (1u << 20) && pub <= ram_size - final_off;
+                if (valid && pub >= want) continue;
+                memcpy(ram + o, &want, 4);
+                if (pub != want) final_pub_len = span;
+            }
         }
         if (span > final_len) final_len = span;
         final_span = span;
@@ -1355,7 +1399,7 @@ int hv_dt_fixup_tree(uint64_t offset, uint64_t len) {
            inserts wait for patch_final (grow_final_only). */
         int dummy = 0;
         uint64_t measured = adt_walk(b, room, 0, &dummy, 0, 0);
-        int may_grow = measured && !adt_unresolved(b, measured, 0);
+        int may_grow = !kernel_entered && measured && !adt_unresolved(b, measured, 0);
         int ch = adt_patch(b, room, room, &span, 0, may_grow);
         if (ch < 0) return 0; /* neither an FDT blob nor an ADT */
         adt = 1;
@@ -1386,7 +1430,7 @@ int hv_dt_fixup_tree(uint64_t offset, uint64_t len) {
     final_off = offset;
     final_len = len;
     final_pub_len = len;
-    have_final_len_off = 0;
+    n_final_len_offs = 0;
     final_span = span;
     final_adt = adt;
     fprintf(stderr, "hengevm: device tree: holding the final tree at RAM +%llx (%llu bytes, %s)\n",
@@ -1439,7 +1483,6 @@ static int looks_like_tree(const uint8_t *b, uint64_t avail) {
 }
 
 static void find_boot_args_tree(void) {
-    int had_final = have_final;
     for (uint64_t off = 0; off + 0x1000 <= ram_size; off += 0x4000) {
         const uint64_t *q = (const uint64_t *)(ram + off);
         const uint16_t *h = (const uint16_t *)(ram + off);
@@ -1474,9 +1517,13 @@ static void find_boot_args_tree(void) {
                 dt_pa - ram_base + dt_len > ram_size) continue;
             uint64_t dt_off = dt_pa - ram_base;
             if (looks_like_tree(ram + dt_off, dt_len) && hv_dt_fixup_tree(dt_off, dt_len)) {
-                if (c == 0 && !had_final && !have_final_len_off && dt_off == final_off) {
-                    final_len_off = off + 104; /* the length field patch_final republishs after a grow */
-                    have_final_len_off = 1;
+                /* Every boot_args copy naming the held tree has its length field remembered, so a
+                   tree that grows is published in the copy XNU reads, whichever one that is. */
+                if (c == 0 && dt_off == final_off && n_final_len_offs < FINAL_LEN_OFFS) {
+                    uint64_t lo = off + 104;
+                    int seen = 0;
+                    for (int i = 0; i < n_final_len_offs; i++) seen |= final_len_offs[i] == lo;
+                    if (!seen && lo + 4 <= ram_size) final_len_offs[n_final_len_offs++] = lo;
                 }
                 break; /* keep looking: iBoot may write a later boot_args naming another tree */
             }
@@ -1635,6 +1682,13 @@ static int property_scan_slice(double deadline) {
 static int string_scan_slice(double deadline) {
     size_t nlen = strlen(STOCK_NAME) + 1; /* the property value, NUL included */
     while (scan_cursor + nlen <= ram_size) {
+        /* Once boot_args names the final tree, the copies the string anchor would patch
+           are no longer what the kernel takes: patch_final owns the named tree and the
+           property anchor (1 Hz) covers later copies. On a ≤3 GB boot this scan reached
+           iBoot's template at RAM +40e00000 during handoff and rewrote it while the
+           kernel was starting its CPUs; on 4 GB its slower page scan let boot_args
+           arrive first and the string phase was skipped. */
+        if (have_final) return 1;
         if (now() >= deadline) return 0;
         uint64_t win = 8ull << 20;
         uint64_t avail = ram_size - scan_cursor;
@@ -1755,7 +1809,10 @@ static void scan_slice(double deadline) {
             continue;
         }
         if (scan_phase == SCAN_STRING) {
-            if (!string_scan_slice(deadline)) return;
+            /* The named final tree takes over as soon as boot_args names it: skip the
+               whole-RAM string anchor then, as a pass that ended after boot_args arrived
+               always did. */
+            if (!have_final && !string_scan_slice(deadline)) return;
             scan_phase = SCAN_PROPERTY;
             continue;
         }
@@ -1808,7 +1865,7 @@ static int repatch_tracked_adts(void) {
     return changed;
 }
 
-void hv_dt_fixup_poll(void) {
+static void poll_locked(void) {
     if (!atomic_load(&active)) return;
     double t = now();
     if (t - started > GIVE_UP) {
@@ -1825,7 +1882,7 @@ void hv_dt_fixup_poll(void) {
     find_boot_args_tree();
     /* The final tree, once boot_args has named it: re-patch at once, no throttle. */
     if (have_final) {
-        int n = patch_final();
+        int n = patch_final(0);
         if (n) {
             fprintf(stderr, "hengevm: device tree (final) at RAM +%llx: rewrote %d string%s\n",
                     (unsigned long long)final_off, n, n == 1 ? "" : "s");
@@ -1846,6 +1903,37 @@ void hv_dt_fixup_poll(void) {
         scan_phase = SCAN_TRACKED;
     }
     scan_slice(now() + SCAN_SLICE);
+}
+
+void hv_dt_fixup_poll(void) {
+    if (!atomic_load(&active)) return;
+    pthread_mutex_lock(&fixup_lock);
+    poll_locked();
+    pthread_mutex_unlock(&fixup_lock);
+}
+
+void hv_dt_fixup_kernel_entry(void) {
+    if (!atomic_load(&active) || kernel_entered) return;
+    pthread_mutex_lock(&fixup_lock);
+    if (atomic_load(&active) && !kernel_entered) {
+        /* boot_args is in RAM by now (iBoot writes it before it jumps to the kernel): find it
+           and finish the tree synchronously, before the kernel's first instruction reads its
+           length into DTEnd. From here on the tree may not grow, except for the final patch
+           below: freezing before the scan keeps other copies the scan finds in place only. */
+        kernel_entered = 1;
+        find_boot_args_tree();
+        if (have_final) {
+            int n = patch_final(1);
+            if (n) {
+                fprintf(stderr, "hengevm: device tree (final) at RAM +%llx: rewrote %d string%s at kernel entry\n",
+                        (unsigned long long)final_off, n, n == 1 ? "" : "s");
+                total_changed += n;
+            }
+        }
+        fprintf(stderr, "hengevm: device tree: kernel entry: tree %s, %llu bytes\n",
+                have_final ? "frozen" : "not found (no boot_args tree)", (unsigned long long)final_span);
+    }
+    pthread_mutex_unlock(&fixup_lock);
 }
 
 static void *scan_thread(void *arg) {

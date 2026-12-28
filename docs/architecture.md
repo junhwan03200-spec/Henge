@@ -31,8 +31,19 @@ translated block unchanged. Only these are rewritten:
 - PC-relative instructions and branches, which get the guest PC filled in;
   same-page branches chain directly to the target block, including conditional
   ones, and cross-page branches check that the page still maps the same code.
-  Indirect branches go through a small cache and fall back to the dispatcher,
-  and returns go through a per-CPU return table;
+  Indirect branches go through a per-CPU cache of 16 flags tables, each 32768 sets of
+  eight ways (256K entries, 4 MB): translated code checks way 0 inline, the shared thunk
+  scans the other seven, and a fill puts the newest target at way 0 and shifts the rest
+  down (the old two-way layout threw a live target out on every third collision -- the
+  boot27 benchmark's 8 targets hashing to one set missed every branch), and fall back to
+  the dispatcher;
+  and returns go through a per-CPU return table (32768 entries for each flags
+  value -- 15-bit index, 8 MB at the front of the HvCpu, with the TLB after it
+  at 0x801000; 4x the old table, which collided call sites 32 KB apart). Its user
+  salt is the current address space's id plus a generation, so a process switch
+  keeps each process's returns and switching back finds them, while a user page
+  or range flush bumps the generation; the kernel salt is bumped on kernel
+  mapping changes;
 - system register access, exceptions, and barriers that touch guest state, which
   call helpers;
 - pointer-authentication instructions, which become a strip or a no-op, since the
@@ -44,18 +55,77 @@ translated block unchanged. Only these are rewritten:
 Each block has a hot part and a cold part, so the paths rarely taken don't sit
 between the ones that are.
 
+The block's plan goes into the persistent translation cache under an anchor:
+the kernel image's blocks under its text anchor, a user mapping's blocks under
+the base of the contiguous run the page sits in (`core/anchor.c`, found once
+per run per boot by walking the guest's page tables down), so a plan replays at
+the next boot's -- and the next process's -- addresses. And when a user page is
+first translated, the page's other plausible block starts (its own start, every
+in-page branch target, the word after every call and indirect branch) are
+decoded and recorded as plans without being placed (`HV_PRECACHE`), so a return,
+an indirect branch or another process's entry into the same code is answered
+from the cache instead of decoded; the recording gate still decides what the
+arena keeps. Both are engine settings switches (`HV_ANCHORS`, `HV_PRECACHE`).
+
+### The pinned tier and page units
+
+The JIT region has two parts (`HV_PIN_MB`). Its tail is the pinned tier: code
+placed there is never evicted, and the ring's segment turn-over only walks the
+front. The kernel's high-address EL1 text (the kernel and its kexts) and the
+dyld shared cache's read-only mapping (an anchored run whose first page carries
+`dyld_v1`) are placed there (`hv_translate_block_pins`), with their own
+per-thread chunk and trampoline; a pinned block's exit refuses a direct chain
+into a ring block (the ring's turn-over would leave its B over rewritten code),
+so it either chains within the pinned tier or keeps its slot and stub. A full
+flush clears both tiers (`hv_jit_reset`), and an eviction never touches the pin
+tier's block records or slots.
+
+With `HV_UNIT`, a page's first translation runs a page-unit pass
+(`hv_translate_unit_try`): the page's other plausible starts are translated in
+one pass, placed, and published, and every same-page exit whose target is one of
+the unit's starts is emitted as a direct B (`put_branch_exit`'s unit link: the
+`site` record's slot is the `HV_TC_SITE_UNIT` marker, with a cold fallback
+exit in the emitted words so the block is correct even before the link is made
+or when a plan is replayed outside a unit). Once all blocks are placed, the unit
+linker patches each link to the target block in the same tier and one
+instruction-cache pass covers them all. The unit's blocks carry `HV_MAKER_UNIT`
+and the pass runs once per page generation and flags (`HvRam.unit`); links that
+fall outside B's reach or to a block the unit did not place keep the fallback.
+
+
+The out-of-line TLB-miss slow paths are shared: each memory access carries a two-word descriptor in the pool
+and a two- or three-word stub (a MOV when the address is not already in x6, an ADR to the descriptor and a
+branch to the block's 1 MB chunk's shared `hv_memslow_thunk` loader). The chunk's trampoline block at its
+start also loads the helper, indirect-branch, xjump, raw-return and exit thunks, so those call sites lose
+their `LDR`/`BR` pair for one `B` (or `BL` when x30 must be the return address). The thunk tries
+`hv_tlb_refill` first and jumps straight to the access's retry site (a word offset from `m->jit.base`,
+patched at placement into the descriptor's second pool word), else calls `hv_helper` and jumps to the join
+site (retry + the distance stored in the descriptor). The older per-site helper tail stays for a live-base
+reload, `HV_K_TEST3` and joins more than 63 words away. That removes about 60% of the TLB-miss cold words and
+about 6% of all emitted code words (measured with `build/density`); the chunk loaders take another ~5%
+(overall 7.27 -> 6.93 words per guest instruction with `HV_SUPERBLOCKS=1 HV_GROUPS=1` on dyld/ls/zsh).
+
 Guest and host both use 16 KB pages, so guest RAM maps onto host pages directly.
 
 ### Walking the page tables once per page
 
 The TLB holds what a page maps to, and a miss walks four levels of descriptor to fill it. A
 slot is one 16 KB page, so a working set larger than 1 GB of pages (65536 slots per table) keeps
-taking entries back, and each one taken back was a walk thrown away. A writable page that carries
+taking entries back, and each one taken back was a walk thrown away. Each entry keeps its read
+and write tags next to the addend so translated memory accesses fetch a tag and addend with one
+`LDP`; the table-major layout's base is 4 KB-aligned, folding the table offset and `HV_CPU_TLB`
+into one rotated `ADD` for the pointer. A writable page that carries
 translated code keeps a code-page write sentinel (`HV_TLB_WRITE_CODE`) in its entry instead of an
 invalid write tag: the inline check still sends every write to the slow path, while C paths read
 the mapping from the entry's read tag, so a write to a code page needs no walk while its code is
-still there.
-`core/mmu.c`'s walk cache remembers the *walk* (on by default, and a switch in the app's Engine settings; `HV_WC=0` turns it off; the cache answers only once the guest has drawn its first frame -- every weaker arm rule let iBootStage1's own table-building be served from it, and its memory panicked macOS 27 there): 4096 sets of four ways per CPU (16384 entries, 1 MB), a set 256 bytes (two cache lines, two ways each), holding the physical base, size, MAIR attribute, permission bits and the leaf descriptor it found and where it was read. A hit is that entry and one read of the leaf descriptor (looking its address up in `m->ram`) instead of the walk's four dependent descriptor reads, and it answers only if the leaf still says what the walk read: xnu changes descriptors in place without a TLBI the cache saw (clearing access flags, invalidating PTEs), and they would otherwise be answered from the cache. A table above the leaf changed without a TLBI is not seen there; `HV_WC_CHECK` walks every hit for real and logs such an answer.
+still there. A plain store into such a page whose write the SMC check keeps is answered in the
+block by the code-page store island (`HV_SMC_ISLAND`, `emit_smc_island`): the sentinel's slot
+names the page's word pair (`HvRam.smc`: the noted-part mask and the translations under way) in
+`pc_state->tlb_smc`, and the island runs hv_code_written's before/after check with two `LDAR`
+loads and the store inline, falling through to the refill stub (the helper path) when the write
+lands on noted code, crosses the page, or races a translation; the guest's flags (the host NZCV)
+are saved and restored around it.
+`core/mmu.c`'s walk cache remembers the *walk* (on by default, and a switch in the app's Engine settings; `HV_WC=0` turns it off; the cache answers only once the guest has drawn its first frame -- every weaker arm rule let iBootStage1's own table-building be served from it, and its memory panicked macOS 27 there): 16384 sets of four ways per CPU (65536 entries, 4 MB), a set 256 bytes (two cache lines, two ways each), holding the physical base, size, MAIR attribute, permission bits and the leaf descriptor it found and where it was read. The 2026-12-26/27 macOS 27 boots (`dc64c73b77bf`, `a314926d0d3c`) showed the 4096- and 8192-set caches at 22-44% hit rate late with 59-181K/s inserts into a full set, so the extra 2 MB and a per-set tree pseudo-LRU (replacing the global clock's arbitrary way choice) target both capacity and thrash. A hit is that entry and one read of the leaf descriptor (looking its address up in `m->ram`) instead of the walk's four dependent descriptor reads, and it answers only if the leaf still says what the walk read: xnu changes descriptors in place without a TLBI the cache saw (clearing access flags, invalidating PTEs), and they would otherwise be answered from the cache. A table above the leaf changed without a TLBI is not seen there; `HV_WC_CHECK` walks every hit for real and logs such an answer. `ram_of` and `ram_of_host` keep the last region on each thread, and a TLB-miss lookup checks the walk cache before the device TLB and computes its effective address, space, tag and set once for the lookup and the fill that follows.
 
 What it holds is keyed on everything a walk reads: the address space (`TTBR0` with the ASID that
 names it for a process, the table base alone for the kernel, so two address spaces never see each
@@ -72,7 +142,9 @@ drops the space that ASID was last switched in under (`asid_base`, and every sta
 a process switch drops nothing -- the stash keeps the incoming space's TLB entries, and the cache
 keeps every space's walks the same way -- a TTBR0 value rewritten with the same one drops that
 space (`iBootStage1` building its tables), and a flush of everything bumps the half's generation,
-which is one store rather than 256 KB of memset. Another CPU's TLBI drops it in the same window
+which is one store rather than a memset of the cache's half. A TTBR1 table change with TCR.A1 clear
+flushes only the kernel half (the `TTBR1`-to-`hv_tlb_flush_kernel` path in `core/mmu.c`), leaving
+every process's TTBR0 entries, walks and branch targets intact. Another CPU's TLBI drops it in the same window
 `walk_seq` guards for the TLB, so a fill that raced it is retried or left to that CPU. Each walk
 sits in one such window and no more: the TLB-miss paths' (`walk_fill` in `core/mmu.c`) spans the
 lookup and the fill it ends in, since the race check is about the fill's install; a caller that
@@ -80,6 +152,15 @@ only asks for the answer takes `hv_mmu_walk`'s own. `HV_STATS` prints its hit ra
 that evicted a walk still in the cache (`wc_replaced`), which is how a run tells capacity from
 drops. `HV_WC=0` turns it off, and `HV_WC_CHECK=1` walks every hit again to count the stale
 answers the leaf read cannot see.
+
+`HV_STATS` also prints the shared TLB-miss slow path's outcome (`refill_failed`: fills that had to fall
+back to the helper), slow-memory causes and TLB miss kinds, the translation lock's hold and wait ticks by
+holder (publishing, chaining, eviction unchain, invalidation, flush), the persistent translation cache's
+recording gate (file coverage, warm threshold, spill-only plans, drops, turn-overs) and a memory breakdown
+by region, live blocks, slot-array prefix, trans-cache arena and entries, spill mapping and guest RAM.
+The diagnostics switches (stats, stats hash, scroll trace, walk-cache check, whole-TLB flush, JIT cap,
+predictor stats and video-decoder log/trace) share the **Diagnostics** section of the app's Engine settings
+(`ios/Henge/EngineTuning.swift`).
 
 ### Apple's matrix instructions
 
@@ -158,6 +239,17 @@ userspace finds the cut-out in the panel description that the DisplayID names. T
 mode list at +0x208/+0x210 is a separate table, so the resolution and the selected
 mode do not change.
 
+A device-shaped Mac screen also follows the host's rotation on this device: the app swaps its
+guest display's width and height (`henge_vm_set_display_swap` in `ios/Henge/Native/henge-vm.c`
+→ `hv_vm_set_display_swap` in `host/vm.c` → `hv_pvg_lite_apply_swap` in `devices/pvg_lite.c`),
+rewriting the page's physical size (+0x14, +0x24, +0x28) and mode ladder with the swapped
+dimensions, advancing the mode-list sequence (+0x200), marking the ack pending (+0xfa9, +0xfc0)
+and raising the mode-change event (+0x100 bit 4) with the GPU interrupt pended. A page first
+written while the host is already turned starts in the turned size, and a restored snapshot
+page takes the current orientation on resume. A fixed 16:9 screen and a Mac on an external
+display keep their own shape; the session's layout, pointer grid, loupe and previews read the
+live mode size (`displayAspect` / `displayPixels` in `ios/Henge/SessionView.swift`).
+
 The built-in signals now number three: page flag +0x60, gfx register +0x1234 port
 type internal, and the page's `BuiltIn` attribute. The tree also carries the
 board/model/`compatible` rewrite and `/product`'s display identity. The panel ID is
@@ -201,8 +293,10 @@ were built, not the growth — `76ed1f5` had taken the insert out whole while th
 name). A copy may still grow only 64 bytes, for a longer serial alone; the finished tree may
 grow into the zero run from its real end (up to 368 bytes: the seven keys and the root's
 rom), and `patch_final` republishes its length in `boot_args` after a grow. `boot_args` is
-read at every poll tick and the scan pass runs in short slices, so the final tree is held and
-patched while iBoot is still finalizing it, before the kernel copies it. All of it goes in
+read at every poll tick and the scan pass runs in short slices; the final tree is held and
+patched while iBoot is still finalizing it or, at the latest, by the kernel-entry hook before
+XNU's first instruction (see below), and frozen there so a later poll cannot move it past
+XNU's `DTEnd`. All of it goes in
 only with the Mac's
 display identity switch on (in the app's machine settings, on by default;
 `HvVmConfig.omit_display_identity` / `hv_dt_fixup_set_display_identity()`). Resolution, the
@@ -348,7 +442,7 @@ with the host's hardware decoder and emits the tile (`TDem`, with the tile's UUI
 landed), and lets the tile's surface go with `rels` once the emit is out, as a frame's is. Each tile's picture is written into the guest's surface the `dtil` lent — its `subs`
 atom names the IOSurface ID, which is the PVG mapper's mapping id, and the mapper's descriptor
 lays the tile surface out (`devices/pvg_lite.c`, `devices/pvg_metal.m`; the wallpaper's tiles are
-`444f` and `420f`) — its region (`,tco`, `,tcd` and `,obp`) at its place in the surface. The
+`444f` and `420f`) — its region (`,tco`, `,tcd` and `,opb`) at its place in the surface. The
 device asks the mapper for the surface's format (`hv_vtdec_lent_format`) before decoding and has
 the hardware decoder return the picture in that format first, so a tile of the same format is
 copied row for row; only a host that gives another format converts, as a frame's is (below). Only
@@ -508,11 +602,13 @@ resolved values over the shifted bytes: the AppleImage4 "non-sensical crypto
 hash method" panic, 2026-12-15). That wait came from 41c18ae (12-16, the
 rounded-corners commit), and it also caught the `/product` display identity
 insert, which had run at the first poll after `boot_args` named the tree,
-while iBoot still ran. The display identity insert is back at that time (the
-tall menu bar and Dynamic Island worked there, and need no knob); the root's
+while iBoot still ran. The display identity insert runs at the first poll after `boot_args` names the
+tree (the tall menu bar and Dynamic Island worked there, and need no knob), or in
+the kernel-entry hook below if no poll gets there first; the root's
 rom insert is off unless `HV_DT_INSERTS=1` (or `on`): it waits for iBoot's
-finalize, so it lands after the guest's kernel has the tree, and the log of
-22:01 shows it: the kernel's own vmm-present answer was 1 for apsd and
+finalize, and before the hook the log of
+22:01 shows it landing after the guest's kernel had the tree: the kernel's own
+vmm-present answer was 1 for apsd and
 WindowServer until `root gains rom` (the root's rom moved every child node by
 44 bytes, `/chosen` among them), then 0 at the hook's block, the hook took 0
 for not being the handler and stood down, and the guest -- answering bare
@@ -525,8 +621,23 @@ are made either way; a short slot still grows where the slack is all zero.
 The tree's length is
 `boot_args`' `deviceTreeLength`, a 32-bit field
 at +104 (with `CommandLine` at +108); after a grow it is republished there as a
-uint32, every poll while the fixup stands, so a length iBoot wrote from before the
-move is put right again.
+uint32, every poll while the fixup stands, in every `boot_args` copy that names the
+tree, so a length iBoot wrote from before the move is put right again. A length
+already covering the tree (iBoot's page-rounded value) is left as iBoot wrote it:
+XNU uses it as its DTEnd radius, so the fixup never shrinks it. XNU fixes its own
+`DTEnd` once, from that length at `SecureDTInit` (its first instructions), so the
+last grow must happen before the kernel runs: the dispatcher calls the host's
+kernel-entry hook (`HvMachine.on_kernel_entry` in `core/machine.h`,
+`hv_dt_fixup_kernel_entry` in `host/dt_fixup.c`) on the first high-VA EL1 block,
+before that block is translated or executed. There the final tree is found through
+`boot_args`, patched (the display identity insert, a grown slot, the root's rom) and
+a length it outgrew is republished; the tree is frozen before the scan, so any
+other copy the scan finds is only patched in place, and after that only in-place
+writes are made. A tree grown after XNU started left nodes past `DTEnd` and panicked
+in `device_tree.c` ("Device tree pointer outside of device tree region"), or stalled
+the 3 GB boot in the kernel with no frame; turning the display identity switch off
+avoided it. The scan thread and the kernel-entry hook share a mutex so a poll cannot
+grow the tree while the hook freezes it.
 
 ## Sharing
 

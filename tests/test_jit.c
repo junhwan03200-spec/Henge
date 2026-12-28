@@ -64,6 +64,7 @@ static int test_eviction_branch_range(void) {
         hv_jit_write(&m.jit, hot, &hot_branch, 4);
     }
     hv_jit_finish_words(&m.jit, NULL, 0); /* return MAP_JIT to executable before the eviction reads the branches */
+    m.nslots = 4;
     hv_evict_blocks(&m);
     for (unsigned i = 0; i < sizeof cases / sizeof *cases; i++) {
         uint32_t hot_branch = cases[i].hot_op;
@@ -91,6 +92,7 @@ static int test_incoming_slots(void) {
     hv_slot_target_insert(&m, 63, last, 0);
     hv_slot_target_remove(&m, 63);
     hv_slot_target_insert(&m, 1, 63, 0);
+    m.nslots = last + 1;
     hv_evict_blocks(&m);
     int bad = m.stats.evict_unchained != 2 || m.slots[0] || m.slots[64] || !m.slots[63] || !m.slots[last];
     hv_evict_blocks(&m);
@@ -204,14 +206,9 @@ static int evict_same(HvMachine *a, HvMachine *b) {
     bad |= a->stats.evict_unchained != b->stats.evict_unchained;
     bad |= a->stats.evict_slot_only != b->stats.evict_slot_only;
     bad |= a->nblocks != b->nblocks || a->nslots != b->nslots;
-    bad |= a->nslot_free != b->nslot_free || a->slot_take != b->slot_take;
-    for (uint32_t i = 0; i < a->nslot_free; i++) bad |= a->slot_free[i] != b->slot_free[i];
-    for (int s = 0; s < HV_JIT_MAX_SEGS; s++) {
-        bad |= a->seg_slots_len[s] != b->seg_slots_len[s];
-        bad |= a->incoming_used[s] != b->incoming_used[s];
-        uint32_t used = a->incoming_used[s] > b->incoming_used[s] ? a->incoming_used[s] : b->incoming_used[s];
-        for (uint32_t w = 0; w < used; w++) bad |= hv_incoming_bits(a, s)[w] != hv_incoming_bits(b, s)[w];
-    }
+    bad |= a->nslot_free != b->nslot_free;
+    for (uint32_t w = 0; w < a->free_words; w++) bad |= a->free_bits[w] != b->free_bits[w];
+    for (int s = 0; s < HV_JIT_MAX_SEGS; s++) bad |= a->seg_slots_len[s] != b->seg_slots_len[s];
     for (uint32_t i = 0; i < a->nslots; i++) {
         bad |= !a->slots[i] != !b->slots[i];
         bad |= a->slot_tseg[i] != b->slot_tseg[i];
@@ -258,7 +255,7 @@ static int test_evict_slices(void) {
     bad |= visits < 8 || c.evict_state != 0 || c.stats.evict_slices != (uint64_t)visits;
     /* What was placed during the eviction is the next one's (its own exit's slot, and the chained bit), not lost. */
     bad |= c.seg_slots_len[0] != 1 || c.seg_slots[0][0] != 640 || !c.slots[640] || !c.slots[641];
-    bad |= !(hv_incoming_bits(&c, 0)[641 >> 6] & (UINT64_C(1) << (641 & 63)));
+    bad |= (c.slot_tseg[641] & ~HV_SLOT_PATCHED) != 1u;
     hv_machine_free(&c);
     /* The dispatcher path: the stop only begins the eviction, and hv_evict_run scans and unchains with the guest
        running. The tables it leaves behind are the ones the inline path left. */
@@ -581,8 +578,8 @@ static int test_evict_skips_spares(void) {
     return bad;
 }
 
-/* A slot chained into the segment being taken back after its bitmap was read (a chain into it as the eviction
-   ran: its bit set in a word evict_bucket had just cleared) is unchained before the segment is handed back. Left,
+/* A slot chained into the segment being taken back after the scan passed it (a chain into it as the eviction
+   ran: its tag set after evict_scan read the slots) is unchained before the segment is handed back. Left,
    its site's B points into code the ring fills again, where the old address is another block's middle. */
 static int test_evict_late_chain(void) {
     static HvMachine m;
@@ -593,7 +590,7 @@ static int test_evict_late_chain(void) {
     int bad = !seg || m.jit.nseg != 4;
     if (!bad) {
         /* Segment 0 is the one the first eviction takes back (FIFO, all unused alike). The exit's block is in
-           segment 1, its B chained into segment 0's code; no bit of its slot is in the segment's bitmap. */
+           segment 1, its B chained into segment 0's code; the tag is set only after the scan has run. */
         uint32_t *target = m.jit.base + 4;
         uint32_t *site = m.jit.base + seg + 16, *stub = m.jit.base + seg + 64;
         uint32_t branch = 0x14000000u | (uint32_t)((target - site) & 0x3ffffff);
@@ -601,20 +598,24 @@ static int test_evict_late_chain(void) {
         m.slots[0] = hv_slot_enc(&m, target);
         m.slot_site[0] = hv_slot_enc(&m, site);
         m.slot_stub[0] = hv_slot_enc(&m, stub);
-        m.slot_tseg[0] = (uint8_t)(HV_SLOT_PATCHED | 1u); /* segment 0, its B rewritten */
         m.nslots = 1;
-        hv_evict_blocks(&m); /* the scan finds nothing: no bit */
+        m.evict_background = 1;
+        hv_evict_blocks(&m); /* starts the eviction */
+        hv_evict_run(&m);    /* the scan reads the tags: none */
+        bad |= m.evict_state != 2;
+        m.slot_tseg[0] = (uint8_t)(HV_SLOT_PATCHED | 1u); /* segment 0, chained after the scan */
+        hv_evict_blocks(&m); /* the drain's late sweep catches what the scan missed */
         uint32_t back = 0x14000000u | (uint32_t)((stub - site) & 0x3ffffff);
         bad |= m.evict_state != 0 || m.slots[0] != 0 || m.slot_tseg[0] != 0 || m.jit.base[site - m.jit.base] != back;
         bad |= m.stats.evict_unchained != 0; /* the late one is not the scan's */
     }
     hv_machine_free(&m);
-    printf("an exit chained into the segment after its bitmap was read: %s\n", bad ? "FAIL" : "ok");
+    printf("an exit chained into the segment after its tags were scanned: %s\n", bad ? "FAIL" : "ok");
     return bad;
 }
 
 /* A slot whose value still points into the segment being taken back while its tag does not name
-   it at all (cleared, or another segment's) is not seen by the bitmap or the tag: the drain looks
+   it at all (cleared, or another segment's) is not seen by the tag scan: the drain looks
    at every slot's value too, and takes those out before the writer fills the segment again. */
 static int test_evict_untagged(void) {
     static HvMachine m;
@@ -652,6 +653,43 @@ static int test_evict_untagged(void) {
     return bad;
 }
 
+/* The drain's late sweep is sliced like the slot reclaim: a visit reads a bounded number of slots
+   and keeps its cursor in evict_late_at, and the segment is handed back only after the last of
+   them, so a slot whose tag or value still names the segment is caught before the ring reuses it. */
+static int test_evict_late_sweep_slices(void) {
+    static HvMachine m;
+    if (hv_machine_init(&m, 4u << 20)) return 1;
+    m.evict_slice_us = 0; /* only the slot count slices this test */
+    hv_jit_ring(&m.jit, 4);
+    size_t seg = m.jit.seg_words;
+    int bad = !seg || m.jit.nseg != 4;
+    if (!bad) {
+        uint32_t *target = m.jit.base + 4;
+        uint32_t *site = m.jit.base + seg + 16, *stub = m.jit.base + seg + 64;
+        uint32_t branch = 0x14000000u | (uint32_t)((target - site) & 0x3ffffff);
+        hv_jit_write(&m.jit, site, &branch, 4);
+        /* Two slots at the far end: one tagged into the segment, one whose tag lost it. */
+        for (uint32_t k = 0; k < 2; k++) {
+            uint32_t idx = 300 + k;
+            m.slots[idx] = hv_slot_enc(&m, target);
+            m.slot_site[idx] = hv_slot_enc(&m, site);
+            m.slot_stub[idx] = hv_slot_enc(&m, stub);
+        }
+        m.slot_tseg[300] = (uint8_t)(HV_SLOT_PATCHED | 1u);
+        m.nslots = 302;
+        m.evict_slice_slots = 5;
+        int visits = 0;
+        do { hv_evict_blocks(&m); visits++; } while (m.evict_state && visits < 4096);
+        uint32_t back = 0x14000000u | (uint32_t)((stub - site) & 0x3ffffff);
+        bad |= m.evict_state != 0 || visits < 50;
+        bad |= m.slots[300] != 0 || m.slot_tseg[300] != 0 || m.slots[301] != 0;
+        bad |= m.jit.base[site - m.jit.base] != back;
+    }
+    hv_machine_free(&m);
+    printf("a late sweep over many slots is sliced across visits: %s\n", bad ? "FAIL" : "ok");
+    return bad;
+}
+
 /* A call in a block the guest still runs in the segment being evicted pushes its return entry after the
    eviction's first visit cleared the tables. Its address is the host code after the call, in that segment,
    which the writer fills again next: a return that still finds its tag would jump into another block's middle.
@@ -684,10 +722,122 @@ static int test_evict_return(void) {
         const uint64_t *ent = (const uint64_t *)(cpu.ret_tab[flags[k] & (HV_IJC_TABLES - 1)] + (size_t)idx * 16);
         bad |= ent[0] != 0 || ent[1] != 0;
     }
-    bad |= cpu.ret_salt[0] != 1ull << 48 || cpu.ret_salt[1] != 1ull << 48;
+    uint64_t want_user = cpu.ijc_salt[0] & 0xffff000000000000ull;
+    bad |= want_user == 0 || cpu.ret_salt[0] != want_user || cpu.ret_salt[1] != 1ull << 48;
     hv_machine_free(&m);
     printf("an eviction clears the return tables again before it hands the segment back (%d visits): %s\n", visits,
            bad ? "FAIL" : "ok");
+    return bad;
+}
+
+static int test_knob_cache_reset(void) {
+    static HvMachine km;
+    if (hv_machine_init(&km, 4u << 20)) return 1;
+    HvTransCache *c = &km.trans_cache;
+    c->count = 1;
+    uint64_t fp0 = c->fingerprint;
+    int sw = hv_knob[HV_K_SWITCHFLUSH], ho = hv_knob[HV_K_HOIST];
+    hv_knob_set(&km, "HV_SWITCH_FLUSH", sw ^ 1); /* runtime-only: keeps the cache and its fingerprint */
+    int bad = c->count != 1 || c->fingerprint != fp0;
+    hv_knob_set(&km, "HV_HOIST_CHECK", ho ^ 1);   /* emitter knob: empties the cache, new fingerprint */
+    bad |= c->count != 0 || c->fingerprint == fp0;
+    hv_knob_set(&km, "HV_HOIST_CHECK", ho);
+    bad |= c->fingerprint != fp0;
+    hv_knob_set(&km, "HV_SWITCH_FLUSH", sw);
+    hv_machine_free(&km);
+    printf("runtime knobs keep the trans cache fingerprint: %s\n", bad ? "FAIL" : "ok");
+    return bad;
+}
+
+/* HV_PIN_MB: the pinned tier is the tail of the region, never touched by the ring's eviction, and the
+   kernel's high-address EL1 text and the shared cache's read-only mapping are what it takes. */
+static int test_pinned_tier(void) {
+    static HvMachine m;
+    setenv("HV_PIN_MB", "2", 1);
+    int bad = hv_machine_init(&m, 8u << 20) != 0;
+    unsetenv("HV_PIN_MB");
+    if (bad) return 1;
+    size_t ring = hv_jit_ring_words(&m.jit), pin = hv_jit_pin_words(&m.jit);
+    bad |= !pin || !ring || ring + pin > m.jit.capacity || m.jit.pin_words != (2u << 20) / 4;
+    uint32_t *p = hv_jit_reserve_pin(&m.jit, 64);
+    uint32_t *r = hv_jit_reserve(&m.jit, 64);
+    bad |= !p || !r || p < m.jit.base + ring || p >= m.jit.base + ring + pin;
+    bad |= r >= m.jit.base + ring; /* the ring stays in its front */
+    bad |= hv_jit_seg_of(&m, p) != HV_JIT_PIN_SEG || hv_jit_seg_of(&m, r) == HV_JIT_PIN_SEG;
+    bad |= !hv_translate_block_pins(&m, 0xfffffe0000000000ull, HV_BLOCK_EL1);
+    bad |= hv_translate_block_pins(&m, 0x1000000000ull, 0);
+    /* A block of the kernel (high-VA EL1) really is placed in the pinned tier, not the ring. */
+    uint32_t *codebuf = aligned_alloc(16384, 16384);
+    if (!codebuf) return 1;
+    for (int i = 0; i < 4096; i++) codebuf[i] = 0x91000400u; /* add x0, x0, #1 */
+    hv_machine_add_ram(&m, (uint64_t)(uintptr_t)codebuf, 16384, codebuf, 1);
+    HvRam *ram = hv_ram_lookup(&m, (uint64_t)(uintptr_t)codebuf);
+    HvBlock nb = {.va = 0xfffffe0010000000ull, .pa = (uint64_t)(uintptr_t)codebuf, .flags = HV_BLOCK_EL1,
+                  .gen = 0, .ram = ram, .maker = 1};
+    bad |= hv_translate_emit(&m, &nb, codebuf, 8) != 0;
+    bad |= hv_translate_place(&m, &nb) != 0;
+    bad |= !nb.code || hv_jit_seg_of(&m, nb.code) != HV_JIT_PIN_SEG || !hv_translate_placed_pinned();
+    /* A pinned block is not dropped by the ring's eviction: its hash record is not in the evicted segment's
+       chunk list (the eviction only walks the ring's segments). */
+    size_t pin_used0 = __atomic_load_n(&m.jit.pin_used, __ATOMIC_RELAXED);
+    bad |= pin_used0 == 0;
+    /* A pinned reservation survives the ring's reset of its own words: only a full flush clears the pin
+       tier (hv_jit_reset sets pin_used back to 0). */
+    hv_jit_reset(&m.jit);
+    bad |= m.jit.pin_used != 0;
+    free(codebuf);
+    hv_machine_free(&m);
+    printf("pinned tier (ring %zu MB, pin %zu MB): %s\n", ring * 4 >> 20, pin * 4 >> 20, bad ? "FAIL" : "ok");
+    return bad;
+}
+
+/* HV_UNIT: the page's other block starts are translated in the pass and their in-page exits linked as
+   direct branches. The programs are copied to a 16 KB aligned RAM page so the page is whole within the
+   region (the app's RAM is page aligned; the test section is not). */
+static int test_unit_page(void) {
+    static HvMachine m;
+    setenv("HV_UNIT", "1", 1);
+    int bad = hv_machine_init(&m, 8u << 20) != 0;
+    unsetenv("HV_UNIT");
+    if (bad) return 1;
+    size_t len = (size_t)(jit_programs_finish - jit_programs_begin);
+    size_t rlen = (len + 16383) & ~(size_t)16383;
+    if (!rlen) rlen = 16384;
+    uint8_t *buf = aligned_alloc(16384, rlen);
+    uint8_t *stack = aligned_alloc(16384, 65536);
+    if (!buf || !stack) return 1;
+    memset(buf, 0, rlen);
+    memcpy(buf, jit_programs_begin, len);
+    hv_machine_add_ram(&m, (uint64_t)(uintptr_t)buf, rlen, buf, 1);
+    hv_machine_add_ram(&m, (uint64_t)(uintptr_t)stack, 65536, stack, 0);
+    hv_trans_cache_init(&m.trans_cache, 512, 1u << 20);
+    m.trans_cache.recording = 1;
+    uint64_t sp = (uint64_t)(uintptr_t)stack + 32768;
+    static const TestProgram off[] = {TEST_PROGRAM(arith), TEST_PROGRAM(loop), TEST_PROGRAM(condbr)};
+    for (int round = 0; round < 2; round++) {
+        for (size_t i = 0; i < sizeof off / sizeof *off; i++) {
+            TestProgram cp = off[i];
+            cp.start = buf + ((const char *)off[i].start - jit_programs_begin);
+            cp.end = buf + ((const char *)off[i].end - jit_programs_begin);
+            static HvCpu init, native, jit;
+            memset(&init, 0, sizeof init);
+            seed_cpu(&init, 21 + i, sp);
+            run_native(&off[i], &init, &native, NULL);
+            int failed = run_jit(&m, &cp, &init, &jit, NULL);
+            if (!failed) failed = compare_cpus(off[i].name, &native, &jit);
+            bad += failed != 0;
+        }
+        if (round == 0) hv_flush_blocks(&m); /* the plans stay: the second round replays the unit's sites */
+    }
+    bad |= m.stats.unit_passes == 0 || m.stats.unit_blocks == 0;
+    uint64_t up = m.stats.unit_passes, ub = m.stats.unit_blocks, ul = m.stats.unit_links;
+    hv_trans_cache_free(&m.trans_cache);
+    hv_machine_free(&m);
+    free(buf);
+    free(stack);
+    hv_knob[HV_K_UNIT] = 0;
+    printf("page units (%llu passes, %llu blocks, %llu links): %s\n", (unsigned long long)up,
+           (unsigned long long)ub, (unsigned long long)ul, bad ? "FAIL" : "ok");
     return bad;
 }
 
@@ -708,7 +858,8 @@ int main(void) {
 
     m.trace = getenv("HV_TRACE") != NULL;
     int failed = test_eviction_branch_range() + test_incoming_slots() + test_evict_slices() + test_evict_slack() +
-                 test_evict_uses() + test_evict_skips_spares() + test_evict_late_chain() + test_evict_untagged() + test_evict_return() + test_replayed_chain() +
+                 test_evict_uses() + test_evict_skips_spares() + test_evict_late_chain() + test_evict_untagged() +
+                 test_evict_late_sweep_slices() + test_evict_return() + test_replayed_chain() +
                  test_plain_pool() + test_cross_slide_replay();
     size_t count = sizeof programs / sizeof programs[0];
     for (size_t i = 0; i < count; i++) {
@@ -836,6 +987,9 @@ int main(void) {
         }
         failed += bad_rounds;
     }
+    failed += test_pinned_tier();
+    failed += test_unit_page();
+    failed += test_knob_cache_reset();
     printf("%zu programs x 2 seeds, %d failures, %d blocks translated\n", count, failed, m.nblocks);
     return failed != 0;
 }

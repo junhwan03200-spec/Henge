@@ -127,6 +127,12 @@ struct RootView: View {
     /// pushed pages' navigation bars change the stacks' insets, and this one is constant,
     /// so HomeView pins its top against it and nothing shifts under a push.
     @State private var windowTopInset: CGFloat = 0
+    /// The pill's top edge in the window, measured at the pill itself: the iPhone bottom
+    /// edge (`bottomEdge`) ends here, so its dissolve runs above the pill instead of
+    /// washing over it. The pill sits in a safe-area inset, which the bottom-anchored
+    /// overlay behind it does not read, so the edge is lifted by measurement, not layout.
+    /// Nil until the pill's first measure, so the edge never flies on a zero.
+    @State private var pillTopY: CGFloat?
     @AppStorage(DeskAppearance.key) private var appearance = DeskAppearance.system
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.colorScheme) private var colorScheme
@@ -198,7 +204,18 @@ struct RootView: View {
                         pageTitle
                             .zIndex(3)
                     }
-                    .overlay(alignment: .bottom) { bottomEdge }
+                    .overlay(alignment: .bottom) {
+                        // The dissolve's lowest edge is the pill's top, not the window's
+                        // bottom: the band stops where the pill begins, as the iPad's edge
+                        // stands beside its pill. The lift is the pill's own measured top
+                        // against the overlay's own bottom — both in the window's space —
+                        // so no layout constant and no safe-area read stands in for it.
+                        GeometryReader { geo in
+                            bottomEdge
+                                .frame(maxHeight: .infinity, alignment: .bottom)
+                                .offset(y: pillTopY.map { $0 - geo.frame(in: .global).maxY } ?? 0)
+                        }
+                    }
                     .safeAreaInset(edge: .bottom, spacing: 0) {
                         tabBar.padding(.bottom, 4)
                     }
@@ -941,6 +958,16 @@ struct RootView: View {
         TabPill(tab: $tab, reselect: { popToRoot[$0, default: 0] += 1 },
                 accent: accentBlend?.accent, accentLight: accentBlend?.accentLight)
             .padding(.horizontal, 16)
+            // Where the pill's top edge stands in the window, for the iPhone bottom edge
+            // to end at (`bottomEdge`'s `pillTopY`). Measured here, at the pill, because
+            // the safe-area inset it lives in is invisible to the overlay it floats over.
+            .background {
+                GeometryReader { geo in
+                    Color.clear
+                        .onAppear { pillTopY = geo.frame(in: .global).minY }
+                        .onChange(of: geo.frame(in: .global).minY) { pillTopY = $0 }
+                }
+            }
             // While the preview takes the screen the pill leaves upward out of the view —
             // the zoom draws under it, never over it — fully opaque on the way up; once the
             // session is up (`pageHidden`), it is simply gone.
@@ -1353,10 +1380,10 @@ private struct TabPill: View {
 
     /// One pill's label. On iPad it is the floating pill the Mac's pages have always had:
     /// the symbol beside the words, a 20-point row. On iPhone it follows the system's own
-    /// tab bar — icon above the words, a taller 40-point group in equal thirds across the
-    /// bar, so the three read as the device's tabs and their capsules sit concentric with
-    /// the bar round them. A pointer over any pill (chosen or not) lifts the whole label a
-    /// step, and lets it back down as it leaves.
+    /// tab bar — icon above the words, a taller 40-point group, each pill as wide as its
+    /// label so the bar itself hugs its three items the way the native floating tab bar
+    /// does, its capsules concentric with the bar round them. A pointer over any pill
+    /// (chosen or not) lifts the whole label a step, and lets it back down as it leaves.
     @ViewBuilder private func pillLabel(_ t: RootView.Tab) -> some View {
         if Device.isPad {
             HStack(spacing: 6) {
@@ -1394,8 +1421,8 @@ private struct TabPill: View {
             .foregroundStyle(Desk.dim)
             .padding(.horizontal, 16)
             .padding(.vertical, 8)
-            // Equal thirds across the bar, as the system's own tab bar lays its items out.
-            .frame(maxWidth: .infinity)
+            // Each pill hugs its label, so the bar is as wide as its three items and no
+            // more — the native tab bar's floating pill, not a rail across the window.
             // The frame is still the pill's own: the highlight and the accent copy are
             // measured from it, so a capsule stays concentric with the bar's.
             .background {

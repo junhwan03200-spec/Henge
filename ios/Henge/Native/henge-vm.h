@@ -84,6 +84,9 @@ void henge_vm_net_offload(uint64_t *checksummed, uint64_t *joined, uint64_t *rec
 void henge_vm_efficiency(uint64_t *slow_ms, uint64_t *input_ms, uint64_t *load_ms, uint64_t *pointer_ms, uint64_t *switches);
 uint64_t henge_vm_dns(int which);          /* guest DNS queries answered through iOS's resolver (0), handed to libslirp (1), unanswered in time (2) */
 int henge_vm_cpus_on(void);                /* CPUs the guest has started */
+/* Once per boot, when the app judges the guest isn't starting: the engine prints each
+   CPU's PC, state, monitored exclusive word and recent blocks to the log. */
+void henge_vm_note_stall(void);
 int henge_vm_guest_el0(void);              /* any CPU running user code right now */
 /* How many times the guest's console locked — the login screen, macOS says so on the
    serial console (vmapple.c). The session's biometric unlock watches it. */
@@ -148,6 +151,10 @@ void henge_vm_inject_mdns_ipv4(const uint8_t *payload, uint32_t len, uint32_t sr
 /* The size macOS is told its screen is. Before henge_vm_boot. */
 void henge_vm_set_display(uint32_t width, uint32_t height);
 void henge_vm_display_size(uint32_t *width, uint32_t *height);
+/* The host's screen is on its side: the guest display's offered modes and physical size
+   swap width and height, live while a Mac runs (or recorded for the next boot/resume).
+   The host only turns its device-shaped screen; a fixed 16:9 one keeps its shape. */
+void henge_vm_set_display_swap(int swapped);
 /* Attach the virtual sound card on the next boot or resume. Enabled by default. */
 void henge_vm_set_sound_device(int enabled);
 /* What the guest's About This Mac says, for the next boot (NULL leaves the vmapple

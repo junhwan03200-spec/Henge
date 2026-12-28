@@ -252,14 +252,14 @@ static const uint8_t tb_touch_report_desc[] = {
     0x09, 0x42, 0x09, 0x47, 0x15, 0, 0x25, 1, 0x75, 1, 0x95, 2, 0x81, 2,
     0x75, 6, 0x95, 1, 0x81, 3,
     0x09, 0x51, 0x25, 0x0f, 0x75, 8, 0x95, 1, 0x81, 2,
-    0x05, 1, 0x09, 0x30, 0x16, 0, 0, 0x27, 0xa9, 0x08, 0x00, 0x00, /* X: 0..2169 */
+    0x05, 1, 0x09, 0x30, 0x16, 0, 0, 0x27, 0x79, 0x08, 0x00, 0x00, /* X: 0..2169 */
     0x09, 0x31, 0x16, 0, 0, 0x27, 0x3b, 0x00, 0x00, 0x00,          /* Y: 0..59 */
     0x75, 16, 0x95, 2, 0x81, 2, 0xc0,
     0x05, 0x0d, 0x09, 0x22, 0xa1, 0x02,
     0x09, 0x42, 0x09, 0x47, 0x15, 0, 0x25, 1, 0x75, 1, 0x95, 2, 0x81, 2,
     0x75, 6, 0x95, 1, 0x81, 3,
     0x09, 0x51, 0x25, 0x0f, 0x75, 8, 0x95, 1, 0x81, 2,
-    0x05, 1, 0x09, 0x30, 0x16, 0, 0, 0x27, 0xa9, 0x08, 0x00, 0x00,
+    0x05, 1, 0x09, 0x30, 0x16, 0, 0, 0x27, 0x79, 0x08, 0x00, 0x00,
     0x09, 0x31, 0x16, 0, 0, 0x27, 0x3b, 0x00, 0x00, 0x00,
     0x75, 16, 0x95, 2, 0x81, 2, 0xc0,
     0x05, 0x0d, 0x09, 0x54, 0x15, 0, 0x25, 2, 0x75, 8, 0x95, 1, 0x81, 2, /* contact count */
@@ -355,6 +355,7 @@ static void load_segment(HvXhci *x, struct HvXhciIntr *it) {
 static void event_to(HvXhci *x, int target, uint64_t param, uint32_t status, uint32_t control) {
     struct HvXhciIntr *it = &x->intr[target < HV_XHCI_INTRS ? target : 0];
     if (!it->erstsz || !it->seg_size) return;
+    x->dg.events++;
     uint32_t trb[4] = {(uint32_t)param, (uint32_t)(param >> 32), status, (control & ~1u) | (uint32_t)it->pcs};
     wr(x, it->seg_base + 16ull * it->index, trb, 16);
     if (++it->index == it->seg_size) { /* next segment, or wrap and flip the cycle */
@@ -374,6 +375,7 @@ static void event(HvXhci *x, uint64_t param, uint32_t status, uint32_t control) 
 }
 
 static void port_event(HvXhci *x, int port) {
+    x->dg.port_events++;
     event(x, (uint64_t)(port + 1) << 24, (uint32_t)CC_SUCCESS << 24, TRB_PORT_STATUS << 10);
 }
 
@@ -511,6 +513,7 @@ static void tp_select(HvXhci *x, int reg) {
 /* The panel's own GINF reply: shape and pixel layout, 65 bytes. */
 static void tb_ginf_reply(uint8_t *r) {
     memset(r, 0, 65);
+    memcpy(r, &(uint32_t){0x01140000}, 4);         /* the response header */
     memcpy(r + 16, &(uint32_t){TB_MSG_GINF}, 4);   /* the response header's msg */
     memcpy(r + 32, &(uint32_t){HV_TB_W}, 4);       /* width */
     memcpy(r + 36, &(uint32_t){HV_TB_H}, 4);       /* height */
@@ -526,6 +529,7 @@ static void tb_ginf_reply(uint8_t *r) {
 /* The framebuffer request's ack: the header plus the request's timestamp, 40 bytes. */
 static void tb_udcl_reply(uint8_t *r, uint64_t timestamp) {
     memset(r, 0, 40);
+    memcpy(r, &(uint32_t){0x01140000}, 4); /* the response header */
     memcpy(r + 16, &(uint32_t){TB_MSG_UDCL}, 4);
     memcpy(r + 32, &timestamp, 8);
 }
@@ -1122,6 +1126,8 @@ static void run_commands(HvXhci *x) {
         ring_advance(&x->cmd);
         int type = (trb[3] >> 10) & 0x3f;
         int slot = (int)(trb[3] >> 24);
+        x->dg.cmds++;
+        x->dg_last_cmd = (uint32_t)type;
         uint64_t ptr = ((uint64_t)trb[1] << 32 | trb[0]) & ~0xfull;
         int cc = CC_SUCCESS;
         if (xlog()) fprintf(stderr, "xhci: command %d slot %d ptr %llx dw3 %08x\n", type, slot, (unsigned long long)ptr, trb[3]);
@@ -1223,21 +1229,36 @@ static void port_write(HvXhci *x, int p, uint32_t v) {
     uint32_t s = x->portsc[p];
     s &= ~(v & PORT_CHANGES); /* write 1 to clear */
     if (v & PORT_PED) s &= ~PORT_PED;
-    if (v & PORT_PR) { /* reset: enabled, in U0 */
+    if (v & PORT_PR) { /* reset: a port with no device has nothing to reset (no event) */
+        if (!(s & PORT_CCS)) {
+            x->portsc[p] = s;
+            return;
+        }
+        /* QEMU's xhci_port_notify reports a change only when its bit is not already pending: a
+           driver retrying the reset against a port whose PRC it has not handled yet must not get
+           an event per write (with the port stuck in polling this wrote ~161K PORTSCs/s and raised
+           58-65K port events/s through the 2026-12-27 boots' first seconds). */
+        int pending = (s & PORT_PRC) != 0;
         s = (s & ~(0xfu << PORT_PLS_SHIFT)) | PORT_PED | PORT_PRC;
         x->portsc[p] = s;
-        port_event(x, p);
+        if (!pending) port_event(x, p);
         return;
     }
     if ((v & PORT_LWS) && (s & PORT_CCS)) {
-        uint32_t pls = (v >> PORT_PLS_SHIFT) & 0xf;
-        s = (s & ~(0xfu << PORT_PLS_SHIFT)) | pls << PORT_PLS_SHIFT;
-        if (pls == 0 || pls == 15) { /* U0 or resume: report the link change */
+        uint32_t old_pls = (s >> PORT_PLS_SHIFT) & 0xfu;
+        uint32_t pls = (v >> PORT_PLS_SHIFT) & 0xfu;
+        /* Report a link change only when the link state actually moves, as QEMU's xhci_port_write
+           does. macOS rewrites PORTSC with LWS|U0 while the port is already in U0; emitting a
+           port-status event for that made the interrupt handler write it again, the 1-2M/s xHCI
+           storm of the 2026-12-27 boot (130K port events/s against 16K/s of real commands). */
+        if (pls == 0 && old_pls != 0) { /* U0: link change */
             s = (s & ~(0xfu << PORT_PLS_SHIFT)) | PORT_PLC;
             x->portsc[p] = s;
             port_event(x, p);
             return;
         }
+        if (pls == 3 && old_pls < 3) /* U3 suspend: the link state changes, no event (scenario 3) */
+            s = (s & ~(0xfu << PORT_PLS_SHIFT)) | (3u << PORT_PLS_SHIFT);
     }
     s = (s & ~PORT_PP) | (v & PORT_PP);
     x->portsc[p] = s;
@@ -1299,6 +1320,7 @@ static void reset(HvXhci *x) {
 static uint64_t bar_read(HvPciDev *d, int bar, uint64_t off, unsigned size) {
     HvXhci *x = d->opaque;
     if (bar != 0) return 0;
+    x->dg.reads++;
     uint64_t v = 0;
     if (xlog()) {
         static int n;
@@ -1364,12 +1386,15 @@ static void set64(uint64_t *f, uint64_t off_in_reg, uint64_t v, unsigned size) {
 static void bar_write(HvPciDev *d, int bar, uint64_t off, uint64_t v, unsigned size) {
     HvXhci *x = d->opaque;
     if (bar != 0) return;
+    x->dg.writes++;
     if (xlog() && off < DB) fprintf(stderr, "xhci: write +%llx = %llx (%u)\n", (unsigned long long)off, (unsigned long long)v, size);
     if (off >= OP && off < PORTREGS) {
         uint64_t r = off - OP;
         switch (r) {
         case 0x00:
+            x->dg.usbcmd++;
             if (v & 2) { /* HCRST */
+                x->dg.hcrst++;
                 reset(x);
                 port_connect(x);
                 x->usbsts |= 1;
@@ -1388,11 +1413,13 @@ static void bar_write(HvPciDev *d, int bar, uint64_t off, uint64_t v, unsigned s
             update_irq(x);
             break;
         case 0x04:
+            x->dg.usbsts++;
             x->usbsts &= ~((uint32_t)v & (1u << 2 | 1u << 3 | 1u << 4 | 1u << 10)); /* HSE, EINT, PCD, SRE: write 1 to clear */
             break;
         case 0x14: x->dnctrl = (uint32_t)v; break;
         case 0x18:
         case 0x1c: {
+            x->dg.crcr++;
             uint64_t crcr = 0;
             set64(&crcr, r - 0x18, v, size);
             if (r == 0x18 && size == 4) { /* low half: pointer low bits and RCS */
@@ -1411,12 +1438,16 @@ static void bar_write(HvPciDev *d, int bar, uint64_t off, uint64_t v, unsigned s
         case 0x38: x->config = (uint32_t)v; break;
         }
     } else if (off >= PORTREGS && off < PORTREGS + 16u * HV_XHCI_PORTS) {
-        if ((off - PORTREGS) % 16 == 0) port_write(x, (int)(off - PORTREGS) / 16, (uint32_t)v);
+        if ((off - PORTREGS) % 16 == 0) {
+            x->dg.portsc++;
+            port_write(x, (int)(off - PORTREGS) / 16, (uint32_t)v);
+        }
     } else if (off >= RT + 0x20 && off < RT + 0x20 + 32u * HV_XHCI_INTRS) {
         struct HvXhciIntr *it = &x->intr[(off - RT - 0x20) / 32];
         uint64_t r = (off - RT - 0x20) % 32;
         switch (r) {
         case 0x00:
+            x->dg.iman++;
             if (v & 1) it->iman &= ~1u; /* IP: write 1 to clear */
             it->iman = (it->iman & 1) | ((uint32_t)v & 2);
             update_irq(x);
@@ -1435,6 +1466,7 @@ static void bar_write(HvPciDev *d, int bar, uint64_t off, uint64_t v, unsigned s
             break;
         case 0x18:
         case 0x1c:
+            x->dg.erdp++;
             set64(&it->erdp, r - 0x18, v, size);
             if (r == 0x18 && (v & 8)) it->erdp &= ~8ull; /* EHB: write 1 to clear */
             break;
@@ -1442,6 +1474,7 @@ static void bar_write(HvPciDev *d, int bar, uint64_t off, uint64_t v, unsigned s
     } else if (off >= DB && off < DB + 4u * (HV_XHCI_SLOTS + 1)) {
         int slot = (int)(off - DB) / 4;
         if (slot == 0) {
+            x->dg.db0++;
             x->cmd_running = 1;
             run_commands(x);
         } else if (slot <= HV_XHCI_SLOTS && x->slots[slot].dev >= 0) {
@@ -1866,10 +1899,53 @@ int hv_xhci_scroll_at(HvXhci *x, int px, int py, int dy) {
     return touchscreen;
 }
 
+static void xhci_diag(HvXhci *x) {
+    if (!x->m || !x->m->stats_interval) return;
+    uint64_t now = touchscreen_now();
+    uint64_t total = x->dg.reads + x->dg.writes + x->dg.cmds + x->dg.events + x->dg.port_events;
+    if (!x->dg_at_ns) {
+        x->dg_at_ns = now;
+        x->dg_last_total = total;
+        x->dg_last = x->dg;
+        return;
+    }
+    uint64_t every = (uint64_t)x->m->stats_interval * 1000000000ull;
+    if (every < 1000000000ull) every = 1000000000ull;
+    if (now - x->dg_at_ns < every) return;
+    double dt = (double)(now - x->dg_at_ns) / 1e9;
+    if (total != x->dg_last_total) {
+        fprintf(stderr, "hengevm: xhci diag/s: regs read %.0f write %.0f (crcr %.0f, hcrst %.0f, usbcmd %.0f, usbsts %.0f, portsc %.0f, iman %.0f, erdp %.0f, doorbell0 %.0f); "
+                        "commands %.0f (last type %u), events %.0f, port events %.0f; usbcmd %x usbsts %x portsc1 %x portsc3 %x\n",
+                (double)(x->dg.reads - x->dg_last.reads) / dt, (double)(x->dg.writes - x->dg_last.writes) / dt,
+                (double)(x->dg.crcr - x->dg_last.crcr) / dt, (double)(x->dg.hcrst - x->dg_last.hcrst) / dt,
+                (double)(x->dg.usbcmd - x->dg_last.usbcmd) / dt, (double)(x->dg.usbsts - x->dg_last.usbsts) / dt,
+                (double)(x->dg.portsc - x->dg_last.portsc) / dt, (double)(x->dg.iman - x->dg_last.iman) / dt,
+                (double)(x->dg.erdp - x->dg_last.erdp) / dt, (double)(x->dg.db0 - x->dg_last.db0) / dt,
+                (double)(x->dg.cmds - x->dg_last.cmds) / dt, x->dg_last_cmd,
+                (double)(x->dg.events - x->dg_last.events) / dt, (double)(x->dg.port_events - x->dg_last.port_events) / dt,
+                x->usbcmd, x->usbsts, x->portsc[0], x->portsc[2]);
+    }
+    x->dg_at_ns = now;
+    x->dg_last_total = total;
+    x->dg_last = x->dg;
+}
+
 void hv_xhci_poll(HvXhci *x) {
     if (!x) return;
     int changed = 0;
+    unsigned link_changed = 0;
     pthread_mutex_lock(&x->mu);
+    /* A connected port the driver has not brought out of polling comes out of it on its own: real
+       link training finishes and the port asserts PLC in U0 (xHCI's port state machine). Nothing
+       here did, so a port sat in PLS=polling from port_connect (or a connect) for ever: the guest
+       polled PORTSC ~130K/s and retried port resets against it for seconds every boot (the
+       2026-12-27 storms: 58-65K port events/s against 5-10 commands/s), quiet the moment the port
+       left polling. Only a running controller: the event has to be deliverable, and a halted
+       controller's port is not being polled. */
+    if (x->usbcmd & 1)
+        for (int p = 0; p < HV_XHCI_PORTS; p++)
+            if ((x->portsc[p] & PORT_CCS) && ((x->portsc[p] >> PORT_PLS_SHIFT) & 0xfu) == 7u)
+                link_changed |= 1u << p;
     uint64_t now = touchscreen_now();
     if (x->ts_connected && !x->ts_release_phase && x->ts_deadline_ns && now >= x->ts_deadline_ns) {
         for (unsigned i = 0; i < HV_TS_FINGERS; i++) {
@@ -1964,6 +2040,16 @@ void hv_xhci_poll(HvXhci *x) {
         fprintf(stderr, "hengevm: touch bar: the panel is %s\n", x->tb_connected ? "on the bus" : "off the bus");
         port_event(x, 4);
     }
+    if (link_changed) {
+        for (int p = 0; p < HV_XHCI_PORTS; p++) {
+            if (!(link_changed & (1u << p))) continue;
+            /* Re-check under the state this visit ends with: a connect or detach may have
+               rewritten the port (the connect itself put it in polling; a detach cleared CCS). */
+            if (!((x->portsc[p] & PORT_CCS) && ((x->portsc[p] >> PORT_PLS_SHIFT) & 0xfu) == 7u)) continue;
+            x->portsc[p] = (x->portsc[p] & ~(0xfu << PORT_PLS_SHIFT)) | PORT_PLC;
+            port_event(x, p);
+        }
+    }
     if (mapped && x->ts_ep0_waiting) {
         for (int slot = 1; slot <= HV_XHCI_SLOTS; slot++) {
             if (!(x->ts_ep0_waiting & (1u << slot))) continue;
@@ -1973,6 +2059,7 @@ void hv_xhci_poll(HvXhci *x) {
     }
     for (int slot = 1; slot <= HV_XHCI_SLOTS; slot++)
         if (x->slots[slot].dev >= 0) run_ep_in(x, slot);
+    xhci_diag(x);
 }
 
 HvXhci *hv_xhci_create(HvMachine *m, HvPcie *bus) {
@@ -2057,19 +2144,21 @@ void hv_xhci_touchbar_touch(HvXhci *x, int phase, int px, int py) {
     if (py < 0) py = 0;
     if (py > HV_TB_H - 1) py = HV_TB_H - 1;
     pthread_mutex_lock(&x->mu);
-    /* One contact: the strip is a row; report ID 1, one finger collection used. */
+    /* One contact: the strip is a row; report ID 1, the first finger collection used.
+       The fields follow tb_touch_report_desc: report ID, one byte of tip/in-range bits
+       and padding, the contact id, X and Y (16 bits each), then the second finger's six
+       bytes and the contact count at byte 13. */
     uint8_t report[HV_TS_REPORT_LEN] = {0};
     report[0] = 1;
     if (phase != 2) {
-        uint8_t *b = report + 2;
-        b[0] = phase == 0 ? 3 : 3;      /* tip down, in range */
-        b[1] = 1;                        /* contact id */
-        b[2] = (uint8_t)(px & 0xff);
-        b[3] = (uint8_t)((px >> 8) & 0xff);
-        b[4] = (uint8_t)(py & 0xff);
-        b[5] = (uint8_t)((py >> 8) & 0xff);
+        report[1] = 3;                   /* tip down, in range */
+        report[2] = 1;                   /* contact id */
+        report[3] = (uint8_t)(px & 0xff);
+        report[4] = (uint8_t)((px >> 8) & 0xff);
+        report[5] = (uint8_t)(py & 0xff);
+        report[6] = (uint8_t)((py >> 8) & 0xff);
     }
-    report[HV_TS_REPORT_LEN - 1] = phase == 2 ? 0 : 1; /* contact count */
+    report[13] = phase == 2 ? 0 : 1;     /* contact count */
     if (x->tb_touch_rtail - x->tb_touch_rhead < HV_TB_TOUCHES)
         memcpy(x->tb_touch_reports[x->tb_touch_rtail++ % HV_TB_TOUCHES], report, HV_TS_REPORT_LEN);
     pthread_mutex_unlock(&x->mu);

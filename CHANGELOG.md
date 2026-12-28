@@ -6,6 +6,780 @@ Every change keeps its original author in the git history.
 
 ## Unreleased
 
+### A Mac screen shaped like this device turns with the host, on this device only
+
+- A Mac whose Screen Shape is This device (`VirtualMac.followsDeviceShape` in
+  `ios/Henge/Machines.swift`) now swaps its guest display's width and height with the host's
+  rotation, so a portrait host gets a portrait macOS desktop instead of a letterboxed
+  landscape one; a fixed 16:9 shape and a Mac shown on an external display keep their own
+  orientation (`ios/Henge/SessionView.swift`: `hostLandscape`, `displaySwapped`,
+  `displayAspect`, `displayPixels`; the host's rotations are not sent while `display.isExternal`).
+- The engine side is a live display-mode swap (`henge_vm_set_display_swap` in
+  `ios/Henge/Native/henge-vm.c`/`.h`, `hv_vm_set_display_swap` in `host/vm.c`, and
+  `hv_pvg_lite_apply_swap` in `devices/pvg_lite.c`/`.h`): the shared display page's physical
+  size and mode ladder are rewritten to the swapped dimensions, its sequence number
+  advances, the mode-change event bit is raised and the GPU interrupt pended, so a running
+  guest can switch to the portrait mode. The first page write uses the orientation in force
+  at start, and a restored snapshot's page is re-synced on resume.
+- The session's layout, pointer normalisation, typing loupe, preview captures and external
+  presentation follow `displayAspect` / `displayPixels` rather than the boot-time
+  `mac.aspect`; a portrait-shaped display fills the upright window like the landscape one
+  (floating controls, the Touch Bar over the lower edge, the typing loupe active), and
+  `MacPreview.save`/`saveNow` take the live aspect.
+  `tests/test_pvg_mapper.c` checks the swapped mode list, physical size, sequence number,
+  mode-change event and turning back. Not verified in a guest: the next rotation should log
+  `hengevm: display: mode WxH (W x H mm)` and macOS's AppleParavirtDisplay should switch its
+  mode to the new first entry.
+
+### The code-page store island checks the TLB entry is for the accessed page
+- The 2026-12-28 macOS 15 log crashed in translated code (`signal 10`, `str w11, [x9, x15]`, host
+  `far 0x11c8cbedb0`) because the new code-page store island accepted any TLB entry whose
+  `write_tag` was `HV_TLB_WRITE_CODE` without checking that the entry mapped the accessed page.
+  A conflict slot holding another page's code-page entry (in the log, slot 25472 held page
+  `fffffdf098e00000` while the store addressed `fffffe0018e00000`) passed the sentinel test, loaded
+  the other page's addend (`0x211afebc000`) and stored through it. The island now compares the
+  entry's `read_tag` with the access's page and exact end before the store, falling through to the
+  ordinary refill stub on a mismatch (`core/translate.c`). `tests/boot27_programs.S` /
+  `tests/test_boot27.c` add `boot27_island_alias`: a translated leaf page and a store to a second
+  VA in the same TLB slot; the result lands in the right page and the leaf page is untouched.
+  Verified: `test_boot27` 45 checks, `test_mmu` 445, `test_jit` 12 programs x 2 seeds plus page
+  units, `test_trans_cache`, `test_mem`, `test_exc` 110, `test_devices` 742, `test_workload` 16, and
+  `make ios-sim-lib IOS_STUBS=1 -j4` pass. Not booted in a guest yet.
+
+### A pinned code tier for the kernel and the shared cache, and page-unit translation with direct in-page links
+- **Pinned tier** (`HV_PIN_MB`, `host/jit_region.c`, `core/translate.c`, `core/dispatch.c`): the JIT region is split
+  into the ring (the front, `hv_jit_ring_words`) and a never-evicted tail (`hv_jit_pin_words`, reserved by
+  `hv_jit_reserve_pin`). The kernel's high-VA EL1 text and the dyld shared cache's read-only mapping (an anchored
+  run whose first page carries `dyld_v1`, `core/anchor.c` `hv_anchor_pinned`) are placed there by
+  `hv_translate_block_pins` and get their own per-thread chunk and trampoline; a pinned block is never taken back by
+  the ring's segment eviction (its segment is `HV_JIT_PIN_SEG` = 64, the arrays are sized `HV_JIT_SEG_SLOTS`), and a
+  pinned block's exit refuses a direct chain into ring code (`chain()` keeps the slot but does not patch the B;
+  `hv_translate_place` skips early chaining) because the ring segment taken back would leave that B over rewritten
+  code. `hv_jit_reset` (a full flush) clears both tiers; `hv_jit_extent` reports whichever is longer. The app's
+  Engine settings gain a Pinned code tier choice (Off / 128 / 256 / 512 MB, default 256 MB); the core default is
+  no tier unless `HV_PIN_MB` asks, so tests see the whole ring.
+- **Page units** (`HV_UNIT`, `core/translate.c` `hv_translate_unit_try`, `core/dispatch.c` lookup): when a page
+  first becomes code, the page's other plausible block starts (page start, every in-page branch target, the word
+  after every call and indirect branch, plus the block that brought the CPU there) are translated in one pass --
+  replayed from the plan cache when one is there, emitted otherwise -- placed and published one by one
+  (`HV_MAKER_UNIT`). A same-page exit whose target is one of the unit's starts is emitted as a direct unit link:
+  `put_branch_exit` writes the slot marker `HV_TC_SITE_UNIT` in the site record and a plain `B` at the site word
+  with a cold `put_exit_to(target)` fallback (so the emitted words are correct before the link is made, and a plan
+  replayed outside a unit runs through the fallback). After the pass the unit's linker patches every link to its
+  target block in the same tier with one instruction-cache pass; a link whose target was not placed or is out of
+  B's range keeps the fallback. The pass runs once per page generation, flags and JIT generation (`HvRam.unit`, 8
+  bytes a guest page while the knob is on); it is skipped for `m->trace` and `log >= 2`. A unit plan's site
+  carries `HV_TC_SITE_UNIT` in the file (translation-cache format version 25, `henge-trans-25`, spill version
+  unchanged), and `hv_translate_replay` skips those sites' slot allocation; `use_plan` validates their word is a B
+  without the stub/cond checks. `HV_UNIT` defaults on in the app's Engine settings (a Translation switch) and off
+  in the core build unless set.
+- Verification: `make build/test_jit` on the build Mac, and `./build/test_jit` passes (new `test_pinned_tier`: a
+  kernel EL1 high-VA block placed in the pinned tier, the ring/pin split and reset; new `test_unit_page`: copied
+  page-aligned programs run with `HV_UNIT` on, page units built with links patched, cache recording and a replay
+  round after a flush, results matching native). The other engine suites (`test_mmu` 445 checks, `test_exc` 110,
+  `test_workload` 16, `test_boot27` 39, `test_trans_cache`, `test_jit_region`, `test_classify`, `test_operands`)
+  pass. Not booted in a guest yet; the next log's `unit passes`/`pinned` counters and the warm boot's translation
+  counts are the measurement.
+- Not yet done: the ring's segment eviction still leaves the pinned tier's `seg_slots[64]` entries until a full
+  flush (they are never drained, which is fine while the tier is finite), and a pinned block's exits into ring
+  code go through the stub while their slot stays tagged until the ring segment is taken back.
+
+### Code-page store writes answer in the block (the code-page store island)
+- The 2026-12-27 log's warm boots (`/scratchpad/henge.log`, the 512 MB ring build) put the biggest
+  slow-memory cause at **code-page writes**: `slow mem causes: code-page write 122K/s` against
+  `tlb miss 37K/s`, `page end 15K/s`, `mmio 2K/s` — each a plain store into a page carrying
+  translated code whose write HV_SMC_FINE keeps (`writes to code pages/s: kept 15-148K/s`, the drop
+  at 0.1-1%). The `kept_code_store` fast path (`5b4f413`) stopped the walk and the generic write,
+  but every such store still left the block: a tag miss to the OOL stub, the refill fast-fail, the
+  full helper entry (12 registers saved and restored twice) and `hv_mem_emulate`'s decode — around
+  a hundred and fifty instructions per store on a page a JIT writes constantly.
+- **The island** (`HV_SMC_ISLAND`, `emit_smc_island` in `core/translate.c`): the SMC check
+  `hv_code_written` makes before and after a kept write now runs inline. hv_tlb_refill's sentinel
+  fast-fail already contains the whole protocol in C; the island lifts it into the cold part of the
+  block as the OOL target of a plain store's failed write-tag check: the entry's tag is compared
+  with `HV_TLB_WRITE_CODE`, the page's word pair is read with `LDAR` (acquire, as hv_code_written's
+  SEQ_CST loads), the write's 256-byte part is tested folded — `(mask >> g0) & (1 | 2*(the write
+  ends in the next part))` — no translation may be under way (`xlat`), then the store runs in the
+  block and the pair is read again: bits appeared, or a translation started under the store, and
+  the block falls through to the refill stub, which drops the page as the helper did. The host
+  NZCV register is the guest's, so the island saves it to the HvCpu's nzcv slot on entry and
+  restores it on every way out (kept, or the stub's fallback). It needs no new TLB field: the SMC
+  word pair `{mask, xlating}` is one `HvPageSmc` per page (`HvRam.smc`, replacing `code_mask` and
+  `xlating`), and each TLB slot names its page's pair in `pc_state->tlb_smc` (set beside the
+  sentinel by `tlb_fill`, `protect_write_tag` and the stash restore, the tag stored with release
+  after the pair, so a block that accepts the tag cannot read a stale pair). The island covers
+  direct single and pair stores whose base the hot check still holds (offset and stolen-base
+  stores keep the helper path; tentative coverage, the log will say what share it is).
+- The island's kept stores count in the stats line's "kept" through `HvCpu.smc_kept_block`
+  (summed into `smc_kept` by `hv_stats_total`, kept across `hv_cpu_reset` so a reset never bends a
+  delta).
+- Verification: `tests/test_boot27.c` gains `boot27_island_writes` (a loop of direct stores into a
+  code page through the changed keeper): 50,000 stores went from 50,000 MEM helpers and
+  1.55 ms to **0 helpers, 0.3 ms**, with the page kept; a write whose part is noted as code still
+  falls back to the helper and drops the page. The full engine suite passes (including
+  `test_exc`'s `smc_far`, kept writes counted through `hv_stats_total` with the island's share),
+  and `make ios-sim-lib IOS_STUBS=1` is clean. Not booted in a guest.
+
+### The Face ID password types more deliberately, after the login screen settles, and cannot leave a key held
+
+- `Keys.typePrecisely` (`ios/Henge/Input.swift`) holds each key a little longer (45 ms, with
+  25 ms around Shift) and leaves a longer gap before the next (80 ms), so a loaded guest
+  sees every press and release as its own report, and a key or Shift still down when the
+  typing stops early (cancelled or the engine never took it) is released rather than left
+  down in the Mac's keyboard state.
+- At the login screen, `typePasswordAfterSheet` waits for the Mac's picture to stop filling
+  in (`settleLoginPicture` in `ios/Henge/SessionView.swift`, three alike 100 ms lit-share
+  samples, bounded at 2.5 s) before the settle and the typing, so keys are not sent into a
+  login window still appearing after an Instant Resume pause; the settle for other prompts
+  and immediately after the Face ID sheet is 650 ms. Not reproduced in a guest: the next
+  login says whether the rare dropped character is gone.
+
+### The machine settings' Unlock card is Biometrics, with a Save button for the password
+- The card's heading was "Unlock"; it is "Biometrics" now (the toggle and its behaviour are
+  unchanged). The password field keeps its Done-to-save, but a "Save Password" button now
+  stands under the dots, storing what is typed in the device's Keychain (`GuestPassword.save`)
+  without resting on the keyboard's Done alone, and the empty-field note tells the reader to
+  tap it (MacSettingsView.swift).
+
+### The iPhone bottom edge's dissolve stops at the pill's top
+- The `bottomEdge` gradient was bottom-anchored to the whole stack, so its band ran over
+  the pill's place on iPhone — the iPad edge stands beside its pill in the layout, but
+  this one is a bottom overlay and read no safe area. The gradient's lowest edge is now
+  lifted onto the pill's measured top (`pillTopY`, read at the pill itself in the window's
+  space against the overlay's own bottom), so the dissolve runs above the pill and stops
+  where the pill begins — by position, not by layering (HengeApp.swift).
+
+### The iPhone tab pill bar hugs its items instead of spanning the window
+- Each iPhone pill label took `.frame(maxWidth: .infinity)`, so the three stretched into
+  equal thirds and the bar ran nearly the window's width. The pills now hug their labels,
+  so the bar is only as wide as its three items and the safe-area inset centres it — the
+  native floating tab bar's shape. The highlight, the accent copy and the drag still read
+  the pills' own measured frames, so nothing else in the bar changes (HengeApp.swift).
+
+### User mappings' translation anchors, and a page pre-decode pass (the desktop's translation churn)
+- The 2026-12-27 log's desktop numbers (`/scratchpad/henge.log`: 25-95K blocks/s translated, translate
+  ticks at 70-290% of wall time, the 512 MB ring turning over 5.5-7.4M blocks a session, the arena at
+  3.99M of 4.19M entries) are user-space work, and the persistent cache answered almost none of it
+  across boots: the desktop hit rate with a warm 1.34 GB file was the same as a cold boot's
+  (44-62% late versus 61-65% intra-boot), because a user plan is keyed by its raw VA, and a user VA
+  is good for one boot -- the dyld shared cache slides per boot, an app binary per process. Two
+  changes attack that, both off-switchable (`HV_ANCHORS=0`, `HV_PRECACHE=0`; both on by default, and
+  neither changes what the emitter writes, so neither is in the cache file's fingerprint):
+  - **Mapping anchors** (`core/anchor.c`, new): a user block's plan is recorded under the base of
+    the contiguous mapped, readable run its page sits in, found by walking the guest's page tables
+    down from the block's page until the run ends (a hole -- an image's PAGEZERO -- or an unreadable
+    page) or the dyld shared cache header's magic (`dyld_v1`) shows. The same build lays the same
+    mappings out the same way every boot, so `va - base` is the same value for the same block every
+    boot and in every process that maps the same binary, whatever each slid: the shared cache's
+    plans and an app's binary plans replay at the next boot's (and next process's) addresses, moved
+    by the difference of the two bases, exactly as the kernel image's plans already replay under its
+    text anchor. Discovery runs on the translating CPU's own thread, once per run per boot (the
+    registry answers after; one line per mapping says where it put the base); a descent that hits
+    its step cap (65536, `HV_ANCHOR_WALK_STEPS` for the tests) publishes the range it walked as one
+    that has no anchor, so nothing is walked twice and the hitch is paid once. The replay path
+    probes the anchored space with the mapping's own base and slides the plan by the difference;
+    the bytes' hash at replay is what keeps one mapping's plan off another mapping's code, as for
+    the kernel's (`tests/test_mmu.c` adds the descent, registry, capped-run and kernel-rule cases).
+  - **Page pre-decode** (`hv_translate_precache_page`, called from the dispatcher after a user
+    page's first block is placed): the page's other plausible block starts -- its own start, every
+    in-page branch target, and the word after every call and indirect branch -- are decoded and
+    recorded as plans *without placing them*, so a return, an indirect branch or another process's
+    call into the same code is answered from the cache instead of decoded again. Each key is marked
+    seen once first (`hv_trans_cache_hot`), so the recording gate still rules: a warm arena takes
+    the plan past its threshold only when the block really executes, and the arena is not filled
+    with predictions for code nobody runs. The plans' exits' slots go straight back -- nothing was
+    placed, so no JIT region, no chains; a write landing while a plan is being recorded drops the
+    page's blocks and the plan's own hash refuses it, the same guards a real translation runs under.
+- Verification: `make test` and `make ios-sim-lib IOS_STUBS=1` pass (run below); the pre-decode and
+  anchor behaviour in a running guest is for the next boot log to say (`user mapping anchored at`
+  lines, and the cache's replay percentages on a warm boot's desktop).
+
+### The `4af7f0d` log: entry sizing aligned with compact plans, bounded turn-overs, and return salts that survive process switches
+- The 2026-12-27 log (build `0.3.5 (101) 4af7f0d72914`: two macOS 27 runs, one macOS 15 run) showed the
+  warm macOS 27 cache loading 3,984,714 plans (1342.3 MB, mean **353.3 B**) into a 4,194,304-entry table:
+  entries were at 95% while bytes were at 87.4%, so the 90% warm gate was closed from the first second
+  and spilled/dropped 2.06M plans (`gate spilled 1,445,611, dropped 2,056,917`). `core/machine.c` now
+  sizes the entry table at **352 B a plan** (1.5 GB arena -> 4,575,604 entries, ~219 MB), putting both
+  gates at ~87% for the same file so the gate stays open through the first boot second (where the
+  kernel entry and first user milestones are). If a boot's plans average larger than 352 B the arena
+  fills first instead; `make_room_locked` now frees a **quarter of the arena** rather than half, matching
+  the entry-table quarter-drop, so a byte-full turn-over cannot double the 391-396 ms `free` phase the
+  log measured for a 1,048,577-plan quarter-drop (`core/trans_cache.c`, `docs/trans-cache.md`).
+- The log's `light branch-cache fills` (499-822K/s, raw-return 177-461K/s) were mostly **return-table
+  misses caused by salt resets**: `hv_ijc_switch` called `ret_new(cpu, 0)` on every process switch
+  (95-170K/s in the macOS 15 run), wiping every process's return predictions, and user page/range TLBIs
+  wiped them again (`core/mmu.c`). The user return salt is now
+  `(process id << 48) | (generation << 32)`: the id is the current ASID's `ijc_salt[0]` cid, so switching
+  back to a process restores its salt (and its cached returns), and only a user page/range flush or
+  `hv_ijc_reset` bumps the generation (invalidating all user returns on that CPU, including the
+  non-current process's); the kernel salt keeps its previous counter. `ret_new_remote` bumps the
+  generation word atomically and `ret_user_switch` uses a CAS to preserve a concurrent remote bump;
+  `hv_ret_clear` now seeds the user salt with the current process id. `tests/test_mmu.c` adds a
+  switch/salt/generation/ASID-drop case (436 checks, 0 failures); `tests/test_jit.c`'s eviction-clear
+  check follows the new cleared user salt. The log's other findings (TTBR1 base+ASID burst still clears
+  the kernel half 17.7K times/s in the first second though user caches survive; warm early replay is low
+  because the first cold file was saved after it had already dropped its earliest plans; the 509 ms late
+  turn-over `free` phase; a one-off XNU debugger trap in run 1; `translated` still 40-60% of time) are
+  recorded in `/scratchpad/macos-27-performance-plan.md` §14.
+- Verification: `build/test_mmu` (436 checks), `test_boot27` (34), `test_exc` (110), `test_devices`
+  (742), `test_workload` (16), `test_trans_cache`, `test_jit`, `test_mem` all pass and `make
+  ios-sim-lib IOS_STUBS=1 -j4` is clean. Not booted in a guest.
+
+### The cross-page branch thunk looks its target up in the indirect-branch cache's right set again
+- The log of build `f552490` has the guest slow in spots; the branch cache is one reason.
+  `f552490` made the indirect-branch cache eight ways in 32768 sets (128-byte sets, 15-bit set
+  index, `hv_ijc_set`/`HV_IJC_SET_SHIFT`), and translated blocks' own lookup was updated, but
+  `_hv_xjump_thunk` (`host/enter.S`) still computed the old two-way set: a 17-bit index
+  (`#(IJC_BITS - 1)`) shifted by 5 (32-byte sets). Every lookup it made read the wrong slot of the
+  table, missed (a tag only ever sits in its own set), and fell into `hv_ijc_resolve`'s C path — the
+  full save/restore, hash and fill — or the dispatcher, for every direct branch to another page
+  that was not chained and every chained exit whose page check missed. It now uses `IJC_SET_BITS`
+  (15) and `IJC_SET_SHIFT` (7), the same set `hv_ijc_set` picks.
+- Not a correctness bug: a miss resolves to the same block, so the guest behaved the same, only
+  slower. Built clean and `build/test_mmu` (426 checks), `build/test_boot27` (34 checks) and
+  `build/test_jit` (12 programs x 2 seeds, 0 failures) pass on the build Mac. Not booted in a guest:
+  the next log's `light branch-cache fills ... (lookup ...)` should be far lower and the blocks/s
+  steadier.
+
+### Indirect-branch cache: eight ways a set (`core/cpu.h`, `core/mmu.h`, `core/mmu.c`, `core/translate.c`, `core/dispatch.c`, `host/enter.S`)
+- The per-flags indirect-branch cache was two ways in 131072 sets (256K entries, 4 MB a
+  table): a third target hashing to a set evicted a live one, and the boot27 benchmark's
+  eight targets hashing to one set missed every branch (50001 `hv_ijc_resolve` fills in
+  50000 branches). It is now eight ways in 32768 sets, the same 256K entries and 4 MB per
+  table. Translated code still checks way 0 with one tag load; a miss enters the shared
+  thunk, which now scans ways 1..7 before resolving; a fill moves a cached tag back to way 0
+  or shifts the older ways down and drops way 7. `ijc_clear_page` clears all eight ways, the
+  dispatcher lookup and the stats victim read use the same set helpers (`hv_ijc_set`,
+  `hv_ijc_set_ptr`, `hv_ijc_lookup`), and `host/vm.c`'s panic dump walks sets and ways. (The
+  old dead-salt demotion test only recognized low, non-kernel VAs, so kernel high-VA tables
+  effectively had one way; the eight-way replacement makes that moot.) `tests/test_mmu.c` adds
+  a unit case for eight colliding targets, refresh, ninth-target eviction and a kernel
+  high-VA fill; `tests/test_boot27.c` checks the benchmark's fill count drops from 50001 to
+  under 64. `build/test_boot27`: IBC 8 targets x 50000 branches 2.13 ms / 50001 fills ->
+  0.31-0.38 ms / 9 fills.
+
+### Compact plan records and the warm gate's second sighting (`core/trans_cache.h`, `core/trans_cache.c`, `core/machine.c`)
+- Plan blobs are smaller: the header is 16 bytes (16-bit counts and flags) instead of 28,
+  `HvTransCacheRel` is 6 bytes (16-bit word offsets and targets, which fit the emitter's
+  16384-word limit) instead of 12, and `HvTransCacheSite` is 24 bytes (fields reordered and
+  narrowed, slot still written as zero so replay hands out its own) instead of 32. The
+  on-disk struct layouts are asserted; `plan_bytes`/`plan_write`/`parse_plan` use them.
+  `HV_TRANS_CACHE_VERSION` is 24 and the format `henge-trans-24` (also required by the IBC
+  lookup's emitted set shift and width); `docs/trans-cache.md` updated. The entry table is
+  sized at 384 B a plan instead of 448 (`core/machine.c`), keeping its count aligned with
+  the smaller byte gate: a 1536 MB arena gets 4,194,304 entries instead of 3,595,117.
+- The warm recording gate now remembers every first sighting: `hv_trans_cache_admit` calls
+  `hv_trans_cache_hot` before checking the threshold (it used to mark only past the
+  threshold), so a plan admitted while the arena was below the gate and asked for again
+  after it closes is admitted on its second sighting instead of waiting for a third. The hot
+  filter is lock-free once allocated (atomic OR in `hv_trans_cache_hot`, atomic clear in
+  `hot_clear` on reset/turn-over), so marking adds no cache-lock traffic to the translation
+  path. `tests/test_trans_cache.c` covers a first-seen block admitted below the gate then
+  admitted past it as a return, and a first-seen block dropped with no spill.
+- `build/test_boot27` additions: warm slide replay of 4099 recorded blocks at a 1 MB slide
+  with moved PAs (4099/4099 replays through content hits, 0 key, 0 anchor0, result correct);
+  cache pressure 20000 plans into a 4096-entry/1 MB cache (2.4-2.8 ms, 16 turn-overs, 16400
+  evicted, 3600 held); warm gate from 70% live admits 937 first-seen plans before the 90%
+  gate closes. A warm replay's 4099 tiny blocks now total 295120 B (mean 72 B a plan).
+
+### MMU-on/process-switch benchmark and walk-cache/TLB path tuning (`tests/test_boot27.c`, `core/mmu.c`)
+- `tests/test_boot27.c` now builds two 16 KB-granule page tables with distinct ASIDs mapping
+  the program and stack identity and one data VA to two buffers, and times four more
+  macOS-27-shaped paths: `mmu mix` (EL1, MMU on, cold TLB: 4 x 1 MB in 0.40-0.45 ms, 64 TLB
+  refills, 65 walk misses), `mmu loop` (same-space live-TLB execution baseline: 49.5-50.5 us
+  per 1 MB pass), `mmu switch` (process switch between the two spaces with the stash keeping
+  TLB entries: 51 us/pass, 0 refills, 64 stash saves/hits), and `mmu switch+TLBI` (switch
+  plus dropping the user TLB and stashes while keeping the walk cache: 52-56 us/pass, 4096
+  refills, 4160 walk hits) -- about 33 ns of refill work per 16 KB page above the execution
+  baseline, and 0.5-1.5 us/pass for the switch itself.
+- `core/mmu.c`: a walk-cache lookup computes its effective VA, address space, generation,
+  register state, tag and set once (`WcKey`, `wc_key`, `wc_find_key`) instead of recomputing
+  them in four places; `walk_fill` checks the walk cache before the device TLB and performs
+  the walk, insert and TLB fill in one window; `ram_of` and `ram_of_host` keep the last RAM
+  region on the thread (page-table descriptor reads and slow-memory lookups); and
+  `hv_tlb_refill` reuses its TLB entry pointer across the fill. The walk cache's answers,
+  descriptor re-read, device TLB, and TLBI/walk_seq protocol are unchanged (test_mmu 426
+  checks, test_mem, test_jit pass). No emitted instruction words changed in this part;
+  `build/density` is unchanged at 6.93 words per guest instruction (hot 3.95, cold 1.70,
+  pool 1.28).
+- Verification this pass (build Mac): `test_boot27` 34 checks, `test_mmu` 426, `test_exc`
+  110, `test_devices` 742, `test_workload` 16, `test_trans_cache`, `test_jit`, `test_mem`,
+  `test_classify` (43 cases), `test_operands` (36 cases), `test_jit_region`, `test_dt_fixup`,
+  `test_shutdown`, `test_pvg_surface` (32), `test_usb_touchscreen`, `test_net_wait`,
+  `test_share` (63), `test_serial`, `test_platform`, `test_legacy_vmm` (183),
+  `test_aux_nvram`, `test_vtdec`, `test_proc_scan` all pass, and `make ios-sim-lib
+  IOS_STUBS=1 -j4` is clean. Not booted in a guest yet.
+
+### A macOS 27 boot-profile benchmark: `build/test_boot27`
+- There were already `build/density` (emitted words per guest instruction on dyld/ls/zsh), `build/test_bench`
+  (native vs JIT time for calls, memory, dispatch and loop code) and `build/test_workload` (the install-profile
+  hot sites: DC ZVA on code pages, TTBR0/TVAL/TLBI/AT helpers, with timings), but nothing that timed the
+  translation-cache lookup/replay, return-table and indirect-branch misses, kept code-page stores and grouped
+  memory path together as the macOS 27 boot log presented them. `tests/test_boot27.c` +
+  `tests/boot27_programs.S` add that benchmark (also in `make test`): it fills a trans cache with 128 plans
+  per 16 KB page and times key hit/miss and content hit/miss (the content miss was the page-chain walk behind
+  the 20–67% translate time); records 4099 plans, flushes the code cache and times the warm replay; runs a
+  call pair 32 KB apart (one return slot with an 8192-entry table) and asserts the layout collides while the
+  32768-entry table misses zero times; runs 8 targets whose VAs hash to one IBC set (one lookup fill per
+  branch); stores 50K times into a translated code page (50K MEM helpers, 50K `smc_kept`); and copies 4 x 1 MB
+  through grouped pair/single accesses checking the buffer. It prints ns/op, ms and the relevant counters, so
+  each future fix can be compared against the same workload in one command: `./build/test_boot27`.
+- Baseline when the benchmark was added on the build Mac: content hit 7.1 ns/op, content miss 5.2 ns/op, key hit 8.5 ns/op;
+  warm replay 4.4 ms cold / 2.4 ms warm (4099 replays); return pair 0.71 ms with 0 raw-return fills; IBC
+  thrash 2.1 ms / 50001 fills; kept writes 1.6 ms; memory mix 0.38 ms / 64 TLB refills. 17 checks, 0 failures.
+  (The next sections record the benchmarks added since and the current 34-check baseline.)
+
+### The translation cache's content lookup is keyed by the block, not its page; return tables are 4x larger; chunk loaders shrink emitted code
+- **Why warm macOS 27 boots translated slowly (the `a314926d` log's 20-67% `of time` after ~47 s):**
+  `hv_trans_cache_find_content` was keyed by the guest 16 KB page: one probe found the page's slot
+  and then walked its chain of plans (up to 128 entries of the 165 MB entries array, each a random
+  line, under the cache's lock). A block that was not cached (or missed on its PA, as slid kernel
+  text does every boot) paid that walk, and the other CPU's replay waited on the same lock, so the
+  two CPUs' `translate_ticks` summed to tens of a second per second while the emitting itself is
+  <1 us a block. The content table in `core/trans_cache.c` is now keyed by the exact block key --
+  the invariant VA (`va - anchor` or the raw VA), which space it is in and its flags -- with a
+  chain per key (normally one plan), so a miss is one probe and one compare. A new test in
+  `tests/test_trans_cache.c` has two blocks on one 16 KB page and a third VA that must miss.
+- **Return table 4x larger and moved ahead of the TLB (`core/cpu.h`, `core/translate.c`).** The log
+  showed ~979K/s light branch-cache fills, and `misses at RET` cannot show them: every return table
+  miss goes through the raw-VA path to `hv_ijc_resolve`. Each flags value's table had 8192 entries
+  (a call site's return address indexed by its instruction index mod 8192, so kernel call sites
+  32 KB apart collided constantly). `HV_RET_BITS` is now 15 (32768 entries a table, 8 MB for all
+  sixteen) and the table sits at `HV_CPU_RET_TAB` 0x1000 with the TLB after it at `HV_CPU_TLB`
+  0x801000, keeping both inside translated code's 16 MB `ADD #imm, LSL #12` reach (slot-major TLB
+  addressing uses two adds for its last pages). The stats line splits light fills into
+  `raw-return` and `lookup` so the next log says which path misses. `hv_ijc_fill` no longer pushes a
+  dead-salt way-0 entry over a live same-salt way 1 (it only demotes way 0 when way 0 is still under
+  the current salt). Translation cache format is `henge-trans-23`; the `HvCpu` layout change also
+  moves the snapshot fingerprint.
+- **Walk cache doubled and given a tree pseudo-LRU (`core/cpu.h`, `core/mmu.c`).** `HV_WC_BITS` is
+  now 14 (16384 sets x 4 ways = 65536 entries, 4 MB per CPU) and an 8 KB per-CPU `wc_lru` byte per
+  set chooses the replacement way (preferring empty/spent ways first) instead of the global clock's
+  arbitrary way. `tests/test_mmu.c` still passes all 421 checks.
+- **Shared chunk loaders cut emitted words by ~5% (`core/translate.c`, `core/trans_cache.h`).** Every
+  1 MB JIT chunk now starts with its chain-stub trampoline plus shared `LDR [x28, thunk]; BR`
+  loaders for the TLB-miss stub, helper calls, indirect-branch miss/exit, xjump, raw return and
+  dispatcher exit, reached with one `B` (or `BL` where x30 must be the return address) patched at
+  placement through two new relocation kinds (`from_cold` 3/4 in `HvTransCacheRel`). On
+  `build/density /usr/lib/dyld /bin/ls /bin/zsh` with `HV_SUPERBLOCKS=1 HV_GROUPS=1`, host words per
+  guest instruction fell 7.27 -> 6.93 (hot 4.03 -> 3.95, cold 1.95 -> 1.70, TLB-miss slow paths
+  0.60 -> 0.42); without groups 8.34 -> 7.94.
+- **Kept code-page writes take a direct helper path (`core/memop.c`).** A plain single/pair store to
+  a code page whose blocks the write keeps (`HV_SMC_FINE`; the inline check took the sentinel slow
+  path) now resolves the page from the sentinel's read tag and performs the store in place with the
+  same before/after `hv_code_written` checks, instead of the generic TLB lookup, chunk loop and
+  `hv_phys_write`. `tests/test_mmu.c` checks a kept 32-bit store leaves the page and its code,
+  writes the word and bumps `slow_why[1]`, and that a store on the block's instruction bits drops
+  the page and still writes.
+- Verified on the build Mac: `test_trans_cache`, `test_mem`, `test_mmu` (421 checks), `test_jit`,
+  `test_exc` (110), `test_devices` (742), `test_workload`, `test_bench`,
+  `test_classify`, `test_jit_region`, `test_operands`, `test_dt_fixup`, `test_shutdown`,
+  `test_pvg_surface`, `test_usb_touchscreen`, `test_net_wait`, `test_share`, `test_serial`,
+  `test_platform`, `test_legacy_vmm`, `test_aux_nvram`, `test_vtdec`, `test_proc_scan`,
+  `test_usb_touchbar` pass, and `make ios-sim-lib IOS_STUBS=1` is clean. Not booted in a guest; the
+  next log should show `translated ... % of time` back to single digits on a warm boot,
+  `light branch-cache fills ... (raw-return X, lookup Y)` with a much lower total, fewer
+  `walk cache ... into a full set` inserts, and lower `translated_words` per block.
+
+### A port the driver leaves in polling trains on its own, and a reset already reported is not reported again
+- The `a314926d` run log's remaining xHCI storm was the boot's connect phase, not the desktop: a
+  port sat in PLS=polling from `port_connect` (or a connect) for ever — real hardware's link
+  training finishes on its own and the port asserts PLC in U0, and nothing here did that. The
+  guest polled PORTSC ~130K/s and retried port resets against the stuck port for seconds every
+  boot (58–65K port events/s against 5–10 commands/s; at desktop it was already quiet). Two fixes
+  (`devices/xhci.c`): `hv_xhci_poll` moves a connected port the controller is running out of
+  polling to U0 with PLC and one port-status event (re-checked against the port's state at apply
+  time, and only while `USBCMD.RS` — a halted controller's port is not being polled); and the
+  port-reset path follows QEMU's `xhci_port_notify`, reporting a change only when its bit is not
+  already pending, so a driver retrying the reset against a PRC it has not handled no longer
+  raises an event per write.
+- `tests/test_usb_touchscreen.c` runs the sequence: ports left polling by an HCRST train to U0
+  with one event each once the controller runs and nothing further after; a port reset reports
+  once, a retry with PRC pending reports nothing, and one handled and repeated reports again.
+
+### The boot veil's "guest isn't starting" judge waits fifteen seconds
+- A warm boot's iBoot ran past five seconds on the boot CPU alone and the app's judge logged
+  "only 1 of 2 CPUs on for 5 s with no frame drawn … the guest isn't starting" before starting
+  fine (build a314926d, boot 2). The window is now fifteen seconds, with the comment naming why
+  (`ios/Henge/SessionView.swift`).
+
+### Warm-cache replay diagnostics, the entry table stops creeping, and comparable milestone lines
+- The `first user code` milestone fired before iBootStage1 (9.7 ms into every boot) because the
+  CPU's `el` field holds the reset value (0) for a boot's first blocks; it now waits for the
+  `kernel entry` milestone (`core/dispatch.c`). The `a314926d` run log caught it: `kernel entry at
+  946.5 ms` was right, `first user code at 9.7 ms` was not.
+- The plan's open items that needed no new diagnostics are in. The persistent cache's load no longer
+  lets a warm file grow its own entry table: `hv_trans_cache_load` keeps the capacity the boot
+  configured for its arena (`HV_TRANS_CACHE_MB / 512`) and takes the file's count plus an eighth only
+  when nothing was configured, so the gate's percentage thresholds hold from boot to boot instead of
+  creeping up one-eighth of the file a boot (`core/trans_cache.c`; `tests/test_trans_cache.c` covers
+  the configured-smaller case, whose table used to grow 3,595,117 → 3,706,029).
+- The warm-replay anomaly of the `0ccac10` log (a 3.3M-plan warm file answering only 1–3% of
+  translations in its first intervals) is now answerable from one stats line: `replay_fill`
+  (`core/translate.c`) counts the direct `(va, pa, flags)` key's hits and unusable hits, the
+  same-bytes content lookup's hits and misses, and how many placed plans were recorded before their
+  boot's text anchor was known (`replay_key_hits`, `replay_key_bad`, `replay_content_hits`,
+  `replay_content_miss`, `replay_anchor0` in `HvStats`), printed under the trans-cache stats block
+  when a file was loaded (`core/dispatch.c`). `tests/test_mem.c`'s replay runs assert the counters
+  agree with what happened.
+- The dispatcher prints one-line milestone timestamps — `kernel entry` (the first high-VA EL1 block,
+  iBoot's exit) and `first user code` (the first EL0 translation) at ms since the machine's RAM was
+  added (`hv_machine_milestone`, `HvMachine.born_at`/`milestones`, `core/machine.c`/`.h`) — so a
+  boot's log carries comparable phase labels whatever the OS, CPU count or cache state.
+  `HV_MILESTONES=0` turns them off. The print follows `print_stats`' rule on the dispatcher path:
+  the host FPCR/FPSR hold the guest's between blocks, so they are parked with `hv_fp_leave`/zero
+  FPCR and restored after — an fprintf's FP use under the guest's FP state otherwise shows up as
+  wrong results in it (`tests/test_mem.c`'s EL0 run caught exactly that).
+- `hv_ram_lookup` (`core/machine.c`) checks the last region hit on this thread before scanning, as
+  `hv_mmio_lookup` already did: the slow-memory helper asks for each access's region, and an MMIO
+  address walked every region.
+- Verified on the build Mac: `test_trans_cache`, `test_mem`, `test_mmu` (419), `test_jit`, `test_exc`
+  (110), `test_devices`, `test_workload`, `test_operands`, `test_classify`, `test_jit_region`,
+  `test_dt_fixup`, `test_shutdown`, `test_usb_touchscreen`, `test_usb_touchbar`, `test_net_wait`,
+  `test_share`, `test_serial`, `test_platform`, `test_legacy_vmm`, `test_aux_nvram`, `test_vtdec`,
+  `test_proc_scan`, `test_pvg_surface` pass, and `make ios-sim-lib IOS_STUBS=1` is clean.
+  (`test_pvg_mapper` keeps its pre-existing `hv_pvg_metal_set_cursor_touch` link failure.)
+  Not booted in a guest; the next run's log should carry the milestone lines and the
+  `trans cache replay:` line.
+
+### The xHCI poll storm: a PORTSC write that did not move the link no longer raises an event
+- The `0ccac10` log's xHCI storm (1–2M MMIO accesses/s for ~20 s at boot and at login, `port events
+  80K–130K/s` against 8–31 real commands/s, guest kernel ~50%) came from `port_write`
+  (`devices/xhci.c`) raising a port-status event on every PORTSC write with `LWS` and `PLS=U0`,
+  whether or not the link state changed. macOS's driver rewrites PORTSC with `LWS|U0` while the
+  port is already in U0; the event's interrupt brought it straight back to write again. The write
+  now reports a link change only when the state actually moves (QEMU's `xhci_port_write` rule), U3
+  is set without an event, and a port reset on a port with no device (CCS clear) does nothing.
+  `tests/test_usb_touchscreen.c` checks that a repeated `LWS|U0` write raises one event and PLC
+  once, then nothing.
+- `tests/test_usb_touchscreen.c` passes.
+
+### TTBR1 rewritten with only a new ASID under TCR.A1 flushes nothing
+- The first boot second's `TTBR1 ~16K/s`, `cache drops/s: full ~16K/s` burst (the log's
+  `TTBR1 changes/s: kernel-only 5, full (ASID changed) 16260; TCR.A1 now 0`) is macOS 27 writing
+  TTBR1 with the same kernel table base and a new ASID field while TCR.A1=1; the end-of-interval
+  print showed A1=0 only because the last TCR write clears it. Our TLB entries are keyed by VA and
+  user entries are dropped on the TTBR0 switch, so a TTBR1 write whose base is unchanged changes no
+  translation we hold: `core/sysreg.c` now drops only the kernel half when the base changes
+  (whatever the ASID says, `hv_tlb_flush_kernel`, never a full flush) and just counts
+  `ttbr1_asid_only` when only the ASID moved (`core/machine.h`, `core/dispatch.c` stats line).
+  `tests/test_mmu.c` covers base-only, base+ASID, ASID-only under A1=1 and A1=0.
+- Also fixed: the `promoted/s` column printed a huge number on the first interval of a new machine
+  (`core/dispatch.c`'s function-local static outlived the machine the count belongs to).
+
+### The esc cap slides down instead of shrinking
+- A press shortened the esc cap's face (`faceHeight - depth`) and dropped it by twice the
+  depth, so the rectangle's height changed as it went down. It now slides down at full
+  height, by one depth, its bottom landing on the base's bottom edge with the lip covered
+  (TouchBar.swift).
+- The esc cap's and the glass popup's outlines were translucent white (`white.opacity(0.10)`
+  and `0.16`); both are now fully opaque, each a shade that follows its own face: the esc
+  cap's rim `escOutlineColor` (white 0.28, lighter than its 0.16 face) and the glass popup's
+  `glassOutlineColor` (white 0.18, dimmer over the black strip so it reads rather than glows).
+
+### The Touch Bar's depth lip is darker than the esc key's
+- The shelf drew both faces' depth lip in one colour (white 0.24): under the black glass the
+  lip read as a lit band rather than a dark base, while the esc cap wanted exactly that lighter
+  base. The glass now has its own darker lip, `glassDepthColor` (white 0.10), so the black
+  strip reads as the raised face with its base all but gone under it, and the esc key's lip
+  lightened a step to `depthColor` (white 0.20) to set the two apart (TouchBar.swift, both
+  the strip and the waiting popup).
+
+### A still wallpaper's tiles land at their own places in its surface: the output point's key is `,opb`
+- The log of build `49b138e` (the user's iPad, Sequoia 15.6.1 guest, `HV_VTDEC_TRACE=1`) has the
+  video decoder sound and the wallpaper's HEIC grid going into **one** 6016x6016 `420f` surface:
+  36 `dtil` tiles, each `decoded a 1024x1024 tile ('420f') ... the picture is written into the
+  guest's surface`, all lending surface 42 — and the trace of each tile's message reads its region
+  `,tco =32p`, `,tcd =32s`, **`,opb =32p`**. The device looked for `,obp` (`devices/vtdec_wire.h`'s
+  `VT_K_OBP` was spelled `o b p`), so the output point read as absent — and an absent point is
+  (0, 0), as the protocol allows — and every one of the 36 tiles was written to the surface's
+  top-left 1024x1024: the last tile's picture there, the rest of the plane zero. A zero `420f`
+  plane is green (Y, Cb, Cr 0 is (0, 135, 0)), so the wallpaper showed as green with one tile's
+  picture in its corner. The earlier per-tile surfaces (one small surface per tile, the 78bc7ef
+  log) hid it: each tile was its own surface, at (0, 0) by definition.
+- `VT_K_OBP` is now `VT_FOURCC(',', 'o', 'p', 'b')` (`devices/vtdec_wire.h`), so the region's
+  destination is the guest's own point and each tile lands where the grid puts it; the comments and
+  `docs/architecture.md` that spelled it `,obp` say `,opb` too. The trace now prints the value of a
+  `=32p`/`=32s` pair (`devices/vtdec.c`'s `param_line`: `,opb =32p 2048, 1024`), so a log says where
+  each tile was put instead of only that a pair was 8 bytes long.
+- `tests/test_vtdec.c` checks the constant's spelling (`VT_K_OBP == VT_FOURCC(',', 'o', 'p', 'b')`)
+  beside the tile session checks; the tile's region write itself was already covered
+  (`check_lent`: 4x2 samples from (2, 0) at (4, 0) land at (4, 0) of the surface).
+- Verified on the build Mac: the objects and tests below. Not booted in a guest: the next Sequoia
+  log's tile lines read `,opb =32p <x>, <y>` with the grid's points, and the still wallpapers draw
+  whole. The time the Wallpapers pane takes per picture was not this: the log's 36 tiles ran at the
+  guest's own pace, no tile failed (`vtdec: end` has no `fails`), and the device answered each one
+  within its queue's round trips.
+
+### The Details page's top edge fades into its tinted blurred Mac, not a black band
+
+- The Details page's top edge used the black wash as its gradient, drawn over a backdrop that
+  already had the wash and the blurred frame in it, so the top read as pitch black instead of
+  matching the tinted blur below. `DeskPageEdge` (`ios/Henge/Theme.swift`) now takes an
+  optional `backdrop` view and masks it with the edge's own ramp, and the session's Details
+  passes the same captured frame, two thin materials and wash it draws behind the page
+  (`detailsBackground` in `ios/Henge/SessionView.swift`), so the fade matches the backdrop.
+
+### The memory fast path drops a load and an adjustment, the walk cache doubles, and a TTBR1 rewrite keeps the user half
+
+- The 2026-12-26 log of build `dc64c73b77bf` (macOS 27.3, 3 GB guest, 2 CPUs) still put memory at 28–31% of
+  guest instructions and 7.7–8.1 hot words each, with 42–49% of out-of-line words in TLB-miss slow paths;
+  its walk cache ran at 22–44% hit rate late with up to 181K/s inserts into a full set, and its first
+  second rewrote TTBR1 about 14,195 times a second. Three Rank 5 changes attack those numbers:
+  - `HvTlbEntry` (`core/cpu.h`) now orders each tag beside the addend (`read_tag`, `addend`, `write_tag`,
+    `exec_tag`), and `put_tlb_slot` (`core/translate.c`) builds the entry pointer with a 4 KB-aligned
+    `HV_CPU_TLB` so the table-major table offset folds into one rotated `ADD`. The inline memory path
+    and grouped range check load the tag and addend with one `LDP` instead of two `LDR`s (the tag check
+    moves to T, leaving the addend in U for the access and group cache). `HV_TLB_ADJ` is now 7 rather
+    than 15, so 8-byte accesses need no correction between the subtract and the page check. On
+    `build/density` with `HV_SUPERBLOCKS=1 HV_GROUPS=1`, `/bin/ls /bin/zsh /usr/lib/dyld` drop from
+    8.18 to 7.97 memory words per memory instruction (hot words 4.09 to 4.03), and EL1 code gets the
+    extra table-major table-add saving as well. The old slot-major layout (`HV_TLBT=0`) keeps its word
+    count; `core/translate.c`'s AT/IC IVAU/DC ZVA offsets and the cross-page chain tag offset follow
+    the new entry layout.
+  - The walk cache (`HV_WC_BITS` 12 -> 13, `core/cpu.h`) is now 8192 sets of four ways per CPU
+    (32768 entries, 2 MB, +1 MB per CPU): the same working set spreads over twice the sets and
+    capacity, cutting the full-set replacements and walks the 27 boot logged. `sizeof(HvCpu)` grows
+    with it, so the instant-resume snapshot fingerprint refuses a file saved by an earlier build.
+  - A TTBR1 table change with `TCR.A1` clear now calls `hv_tlb_flush_kernel` (`core/mmu.c`,
+    `core/mmu.h`, from `core/sysreg.c`) instead of flushing everything: it drops only the kernel
+    half's TLB entries (from the kernel fill log, or a scan), its walk-cache generation and its branch
+    cache/return salt, leaving every process's TTBR0 entries, walks and cached branch targets intact.
+    `tests/test_mmu.c` adds a check that a user TLB entry and walk survive while the kernel's are
+    dropped and the branches' salts change (398 checks).
+  - The persistent translation cache format is version 22 (`henge-trans-22`, `core/trans_cache.h`):
+    a version 21 plan holds the old TLB offsets and page-check words, so the file is refused whole
+    and made again on the first boot of this build.
+- Verified on the build Mac: `build/test_mmu` (398 checks), `build/test_mem` (12 programs x 4 modes +
+  mmio, 0 failures), `build/test_jit` (12 programs x 2 seeds, 0 failures), `build/test_exc` (110 checks),
+  `build/test_workload` (16 checks) all pass, and `make ios-sim-lib IOS_STUBS=1 -j4` compiles clean.
+  Not booted in a guest here: the next 27 log should show fewer walk-cache misses/replacements, a
+  smaller memory word count per guest instruction, and a much smaller TTBR1 flush cost in the first
+  second (user half preserved).
+
+### The translation lock's critical sections shrink, the eviction late sweep is sliced, and a turn-over stops writing every entry
+
+- The 2026-12-26 log of build `dc64c73b77bf` (macOS 27.3, 3 GB guest, 2 CPUs, 512 MB code cache) attributes
+  the translation lock's long holds to stop-the-world eviction (`evict-blocks` 15.6%/8.3% of one CPU at
+  35–36 s) rather than contention on published blocks (`publish` and `chain` held 1.2–1.8% with under 0.6%
+  waited). Three changes shorten those paths:
+  - `chain()` (`core/dispatch.c`) now performs the instruction-cache maintenance for the exit's page
+    (`hv_jit_finish_branch` and `hv_jit_finish`) after releasing the translation lock: the slot and its tag
+    are stored under the lock, and a CPU still running the old branch reaches the target through the slot
+    meanwhile. `lookup()`'s publish path updates the diagnostic `seen_va`/`seen_vapa`/cold-cache bitmaps
+    (2 MB each, touched by hash) after unlocking, atomically, instead of while holding `tr_mu`.
+  - The final late sweep of an evicted code-cache segment (`evict_drain`, `core/dispatch.c`), which reads
+    every slot's tag and value, is now sliced across visits with its cursor in `evict_late_at` like the
+    slot reclaim before it (`core/machine.h`); the segment is only handed back after the last slice, so a
+    visit no longer holds every CPU stopped for the whole `min(nslots, max_slots)` walk. `evict_slice_slots`
+    (the tests' visit limiter) also bounds this sweep, and `tests/test_jit.c` adds a case with an untagged
+    slot near the end of a 302-slot table swept over many visits. The slot-free marks made while every
+    CPU is stopped are plain stores too (`slot_mark_free`), not two atomic read-modify-writes a slot;
+    the stop's mutex/condvar release publishes them to the CPUs that resume and claim slots.
+  - The trans-cache turn-over's `free` phase (447 ms in the same log over a 3.45M-entry table) no longer
+    copies entries one at a time or clears a `used` byte inside every surviving 48-byte entry:
+    `HvTransCache` keeps the replay marks in a `used_bits` bitmap (`core/trans_cache.h`), so the turn-over
+    moves the surviving runs of the table with `memmove` and clears all marks with one small `memset`
+    (`core/trans_cache.c`, `core/translate.c`). The file format is unchanged: record byte 37 is still the
+    mark, read into the bitmap at load and written from it on a dump; the four existing mark/turn-over
+    tests now call `hv_trans_cache_set_used`/`hv_trans_cache_used`.
+- Verified on the build Mac: `build/test_trans_cache` (0 failures), `build/test_jit` (0 failures, including
+  the new sliced late-sweep case), `build/test_mmu` (384 checks), `build/test_mem` (0 failures),
+  `build/test_exc` (110 checks), `build/test_workload` (16 checks), `build/test_devices` (742 checks),
+  `build/test_bench`, `build/test_classify` (43 cases), `build/test_operands` (36 cases) and
+  `build/test_jit_region` all pass; `make ios-sim-lib IOS_STUBS=1 -j4` compiled clean. Not booted in a
+  guest here: the next 27 log should show shorter `evict-blocks` stops (no one-stop late sweep) and the
+  next large turn-over's `free` phase well under the 447 ms it read, while `used` marks still protect
+  replayed plans across a save/load.
+
+### A scattered translation arena stops turning over on every allocation, and a TLB refill that cannot help goes to the helper
+
+- The translation cache no longer turns over once per allocation when its free bytes are scattered:
+  a limited map scan that finds no run moves its cursor past the window it looked at instead of
+  resetting to the front, and while the entry table still has room `add_plan_locked`
+  (`core/trans_cache.c`) tries a wider 2 MB window and then the whole map before making room. When
+  room really has to be made for a scattered arena the fragmentation branch of `make_room_locked`
+  drops a batch of the oldest entries (a thirty-second of the table) rather than one plan, so the
+  index rebuild is amortized instead of paid over and over. The warm gate (`hv_trans_cache_admit`)
+  now also reads the entry count against `HV_TRANS_WARM_PCT`: plans average under the 512 bytes an
+  entry is sized for, so the table filled at about 80% of the arena's bytes before the byte gate
+  ever tripped. In the field log this was 1023 turn-overs in 45 s on Sequoia at 2 GB, each dropping
+  one or two plans with the whole entry index rebuilt under the cache's lock (about 44 ms), the
+  guest's translated rate collapsing to ~1K/s until it froze; the 27 boot's long iBoot fills the same
+  table. The interval stats line's replay share is now `from the file / translated` (the translated
+  count already includes replayed blocks, so the old formula halved it). `tests/test_trans_cache.c`
+  adds a hole beyond the short window that must be found with no eviction, the entry-count gate, and
+  the fragmentation batch drop; `build/test_trans_cache` and the other host tests pass on the build
+  Mac.
+- `hv_tlb_refill` and `hv_tlb_group_refill` (`core/mmu.c`) return 1 (the helper's job) when the TLB
+  entry already maps the page for the access: the inline check then did not fail for a missing
+  mapping, so it failed for something a walk cannot change, such as an atomic or CASP whose
+  alignment the inline check refused (`align=1` for LSE atomics, CAS and CASP). Returning 0 sent the
+  block back to the same failing check for ever inside the JIT. `tests/test_mmu.c` checks the
+  second refill of an already-mapped page returns 1; `build/test_mmu` passes (384 checks).
+- The device tree's published `deviceTreeLength` is never shrunk: `patch_final` (`host/dt_fixup.c`)
+  writes a new length only into copies that publish less than the tree's walked span, and into
+  every `boot_args` copy that names the held tree, not just the first one found. iBoot 27 published
+  573440 (page-rounded) for a 565060-byte tree; writing 565060 before XNU read it was new with the
+  kernel-entry hook, while Sequoia's published length already equaled its tree's span. The hook
+  (`hv_dt_fixup_kernel_entry`) now freezes before `find_boot_args_tree`, so other tree copies the
+  scan finds are patched in place while only the final tree's own patch still inserts and grows;
+  `tests/test_dt_fixup.c` adds the never-shrink check, two `boot_args` copies updated on a grow, and
+  another copy the hook leaves un-grown; `build/test_dt_fixup` passes.
+- Not booted in a guest: the next Sequoia run should no longer slow down and freeze (no run of
+  `making room took` lines, no turn-over storm, the stats replay share near its real value), and the
+  next macOS 27 boot should reach `kprintf initialized`; the 27 stall itself was not reproduced here,
+  so these are the candidate fixes (the trans-cache storm, the refill retry loop, and the device-tree
+  length/hook changes above) rather than a confirmed one.
+
+### The JIT cache keeps its cold code in bounds, TLB misses go through one shared slow path, and engine diagnostics move into their own section
+
+- The translation cache's on-disk warm image is only admitted once the arena is mostly full
+  (`hv_trans_cache_admit`, `core/trans_cache.c`): a plan is replaced only after the loaded
+  image has been used past a gate threshold, 90% of the arena by default
+  (`HV_TRANS_WARM_PCT`, clamped 5..100), so loading a warm image no longer throws away its
+  hot plans almost immediately. Cold spills get their own smaller budget, half the spill
+  ring clamped to 64..512 MB (`HV_SPILL_COLD_MB` overrides), instead of crowding out warm
+  code. The stats log prints the load's warm/cold fill and arena MB, plus the cold budget,
+  gate spilled and dropped counts, and arena turn-overs with their total time.
+- The TLB-miss slow path is one shared routine instead of a per-site block: a site's cold
+  out-of-line stub is now a two-pool-entry descriptor (pc48, operation, flags, join distance,
+  and a placement-patched retry offset) that jumps through `hv_memslow_thunk`
+  (`host/enter.S`, `HV_CPU_MEMSLOW_THUNK`) and either refills and returns straight to the
+  retry word or saves state and calls `hv_helper`, preserving guest x30 across the jump.
+  Placement patches the retry offset's low 32 bits into the pool entry (new relocation
+  kind 2, new pool kinds `POD_DESC` and `POD_DESC_PATCH`, `core/translate.c`), and the
+  cache format is bumped to version 21 (`henge-trans-21`). Sites that need the old tail
+  (`o->reload`, `HV_K_TEST3`, a join distance of 64 or more, or pool overflow) keep it.
+  On the density microbenchmark (`HV_SUPERBLOCKS=1 HV_GROUPS=1 ./build/density /usr/lib/dyld
+  /bin/ls /bin/zsh`) the TLB-miss slow path drops from 1.45 to 0.60 JIT words per
+  instruction and the total from 7.83 to 7.33 (about 6%).
+- The translation metadata no longer keeps a 1-bit-per-2KB page bitmap and a 32-bit
+  slot-free array: `incoming_bits` (about 107 MB at a 1 GB cache) and `slot_free` (about
+  51 MB) are gone, replaced by one per-slot `slot_tseg` byte that is scanned directly in
+  slices and a `free_bits` atomic bitmap with a free count and hint (about 1.7 MB at 1 GB)
+  (`core/machine.h`, `core/dispatch.c`, `core/translate.c`, `core/machine.c`,
+  `host/vm.c`). Invalidation and eviction claim and release slots through `free_bits`.
+  `tests/test_jit.c` is updated for the removed arrays and still passes.
+- Engine tuning's diagnostics now sit in a `Diagnostics` section (`ios/Henge/EngineTuning.swift`)
+  holding `HV_WC_CHECK`, `HV_TLB_FLUSH_ALL`, `HV_JIT_CAP`, `HV_PREDSTAT`, `HV_VTDEC_LOG`,
+  `HV_VTDEC_TRACE`, `HV_STATS_HASH`, `HV_SCROLL_TRACE` and the `HV_STATS` cadence
+  (Off/1s/5s/10s). New diagnostics report translation-lock waiters and hold time by holder
+  (`HV_TR_PUBLISH`, `HV_TR_RETIRE`, `HV_TR_REVIVE`, `HV_TR_CHAIN`, `HV_TR_UNCHAIN`,
+  `HV_TR_FLUSH`, `HV_TR_EVICT_BLOCKS`, `HV_TR_INVALIDATE`), failed TLB refills, per-holder
+  lock waits, the trans-cache gate and load coverage, and a memory MB breakdown (JIT extent
+  and region, blocks live/reserved, slots touched/reserved, trans arena and entries, spill,
+  guest RAM). The iOS app's default JIT code cache budget now scales with the guest memory
+  limit and physical RAM: 512 MB below a 3.5 GB limit, 1024 MB otherwise, 1331 MB with a
+  5 GB limit on a 15 GB device and 1536 MB with an 8 GB limit on one
+  (`ios/Henge/JIT/JITBootstrap.swift`).
+- Tests added to `tests/test_trans_cache.c` (warm gate threshold, cold spill budget and its
+  override, loaded warm/cold coverage), `tests/test_jit.c` (metadata layout) and
+  `tests/test_mem.c` (shared slow-path replay after a flush and a plan dumped and loaded
+  from a file into another machine). They pass on the build Mac along with
+  `test_classify test_jit_region test_operands test_mmu test_exc test_devices test_workload
+  test_dt_fixup test_shutdown`. Not booted in a guest; the iOS app was not rebuilt after
+  the tuning view changes.
+
+### The Touch Bar's esc key and glass sit on a 3D base, its touches match its picture, and its frames go straight to a layer
+
+- The Touch Bar and the esc key now wear a three-dimensional key cap: each face sits on a
+  darker base that leaves a lip below it, and the esc key's face moves down onto that base
+  as its press begins (with the label dimming under the finger), then rises again on
+  release, while it still sends Escape down and up to the Mac. The pressed face compresses
+  as it goes down (its bottom meets the base's bottom, the lip is covered and the face
+  shortens instead of sliding at full height), a quick tap keeps it down for 0.15 s so the
+  click-down is seen, and the esc base is only the lip below the cap, so no lighter band is
+  left at the top (`ios/Henge/TouchBar.swift`).
+- The emulated panel's HID touch report was shifted one byte out of step with its own report
+  descriptor: the tip/in-range bits sat at byte 2, the contact id at byte 3, X and Y across
+  bytes 4-7, and the contact count at byte 31 (the descriptor also declared X's logical
+  maximum as 2217 instead of 2169). The report now starts after the report ID as the
+  descriptor says (tip byte 1, contact id byte 2, X bytes 3-4, Y bytes 5-6, contact count
+  byte 13 after the two finger collections), and the descriptor's X range is 0..2169, so a
+  touch lands where it is made along the whole strip (`devices/xhci.c`,
+  `tests/test_usb_touchbar.c`). The strip's SwiftUI touch is read through a `GeometryReader`
+  over the picture's exact frame, whatever the esc key, gap or padding surround it with.
+- The Touch Bar's picture no longer goes through `UIImage`/`preparingForDisplay()` and a
+  SwiftUI `Image` update for every frame: it is a plain layer (`TouchBarPictureView`) whose
+  `contents` the relay sets directly from a decoded `CGImage` on a background decode queue,
+  with the newest frame winning. `strip` is published only when its shape appears or
+  changes, so a normal frame does no SwiftUI body evaluation at all. The frame store keeps
+  one buffer, skips frames whose pixels did not change, and coalesces its sink wake to at
+  most one queued call, so a burst of guest frames cannot flood the main queue or stall
+  older pictures (`ios/Henge/TouchBar.swift`, `host/share.c`, `tests/test_share.c`).
+- The panel's GINF and UDCL replies now carry the response header (`0x01140000`) the real
+  device's protocol defines, alongside the echoed update id (`devices/xhci.c`).
+
+### Session overlay tools give on single taps, and have a little more room in portrait
+
+- The session's overlay tool buttons (`DeskToolButtonStyle` in `ios/Henge/Theme.swift`) hold
+  their pressed give for a minimum 0.15 s after the finger lifts, so a single quick tap plays
+  the same scale and fade the press does instead of passing too fast to see.
+- The portrait tool row and the floating pill's portrait spacing are slightly wider: the
+  upright row's gap goes from 10 to 12 points (4 from 2 when a saved password adds the
+  biometric tool), and the pill's narrow portrait spacing from 0 to 2
+  (`ios/Henge/SessionView.swift`).
+
+### macOS 27's iBoot patches cover Stage2's 2 GB allocator panic, stay off earlier releases' iBoot, and a stalled boot says what CPU 0 is waiting on
+
+- macOS 27's iBootStage1 and the iBootStage2 it loads over itself (mBoot-20457) assert that
+  usable RAM is at least 2 GB (`ram_size - 0xA00000 >= 2 GB`) and panic before their banners
+  with 2 GB or less (`iBoot Panic: : b52410ccdddf740:497`). iBootStage1's check was patched
+  at a fixed address; iBootStage2 loads over it at the same 0x7006c000 base and repeats the
+  check elsewhere. `hv_iboot_patch_low_ram_page` (`core/machine.c`, called from
+  `core/dispatch.c` for every low-VA EL1 iBoot page about to be translated when guest RAM is
+  under 2 GB + 10 MB) scans the 16 KB page for the `lsr x8, x0, #31 ; cbz x8/w8, ...` pair
+  and NOPs the branch. The patch now applies only to mBoot-20457 iBoot images: the build tag
+  is looked for in the image's first 4 KB (`iboot_is_macos27`), so Sequoia's iBoot-11881
+  (which already booted at 2 GB) and earlier releases' iBoot are not rewritten. Stage1's
+  fixed-address patch (`hv_iboot_stage1_patch`) looks for the stage banner in the image too,
+  since 27.3's reads "Microkernel iBootStage1 for vma2".
+- The 2 GB boot then panicked in iBootStage2's region allocator at
+  `iBoot Panic: : 12fee2c9d9c358a:703` (pvpanic event 2, guest restart). That line is the
+  allocator's out-of-space check: mBoot-20457's Stage2 starts its free span at 0xE8A90000
+  (just past the last fixed region, 0xE8A8C000) and its kernelcache reservation (region
+  0x1FA) asks for 480 MB, while 2 GB has only 117 MB above the base; 3 GB and 4 GB fit.
+  The same page patch now also rewrites two unique Stage2 instruction sequences when guest
+  RAM is under 2 GB + 10 MB: the free-span base becomes the unused 246 MB hole
+  [0xD1400000, 0xE0A00000) (the allocator's own fixed-region scan stops the top at that
+  region, leaving 245.5 MB after its 448 KB top-placed regions), and the kernelcache
+  reservation drops from 480 MB to 128 MB (0x08000000), enough for the 78.3 MB kernelcache
+  and the 48 MB region 0xBF with about 69 MB to spare. Only mBoot-20457 images are matched,
+  so 3 GB, 4 GB and Sequoia's iBoot-11881 are unchanged. `tests/test_mmu.c` checks the
+  Stage1 and Stage2 patches, the new encodings, their idempotence, that a 3 GB guest is
+  untouched, and that a Sequoia-tagged iBoot image is left alone; `build/test_mmu`
+  (381 checks) and `build/test_dt_fixup` pass on the build Mac. Not booted in a guest: the
+  next 2 GB boot should log `hengevm: iBoot: patched ... 2 GB boot fixup ...` and pass
+  Stage2 without the `12fee2c9d9c358a:703` panic.
+- The ≤3 GB Sequoia (iBoot-11881) stall and the 2 GB Sequoia XNU panic had the same cause, the
+  `/product` display identity insert growing the final device tree after XNU had started
+  (`b2f758b` reads `boot_args` every poll and inserted at once): XNU's `SecureDTInit`
+  (`pexpert/gen/device_tree.c`) fixes `DTEnd = DTRootNode + boot_args->deviceTreeLength` when
+  the kernel starts, before the host poll finds `boot_args` and inserts the keys. The insert
+  then moves the tree's tail (`filesystems-props`, `port-virtual-1`) past `DTEnd`: the 2 GB
+  boot panicked in XNU with `Device tree pointer outside of device tree region` and the 3 GB
+  boot looped in the kernel with no frame (the stall diagnostic printed CPU 0's PC in
+  `fffffe...` and the same recent PC repeatedly, not a WFE wait). Turning off display
+  identity let it boot. The engine's dispatcher now calls a one-shot `HvMachine.on_kernel_entry`
+  callback (`core/machine.h`, `core/dispatch.c`) on the first high-VA EL1 block, before that
+  block is translated or executed; `host/vm.c` points it at `hv_dt_fixup_kernel_entry`
+  (`host/dt_fixup.c`), which finds `boot_args`, runs the final patch (the display insert, a
+  grown slot, the root's rom) and republishes `deviceTreeLength` before XNU reads it, then
+  freezes growth (in-place writes only). The scan thread and the hook share a mutex, so a poll
+  cannot grow the tree while the hook freezes it. `tests/test_dt_fixup.c` checks the hook
+  finalizes without a poll, republishes the length, and that later polls or a tree held after
+  kernel entry never grow it; `build/test_dt_fixup` and `build/test_mmu` (370 checks) pass on
+  the build Mac. Not booted in a guest: the next Sequoia 2 GB and 3 GB boots with display
+  identity should log `device tree: kernel entry: tree frozen ...` before XNU's lines and boot.
+- The "the guest isn't starting" judge still calls `henge_vm_note_stall`
+  (`ios/Henge/Native/henge-vm.c`, `hv_vm_note_stall` in `host/vm.c`): once per boot it prints
+  each CPU's state, guest PC, DAIF and monitored exclusive address, the word there read
+  through the guest's page tables, and the CPU's last dispatcher-entered blocks.
+- The earlier dt_fixup change stays: once `boot_args` names the final tree the whole-RAM
+  product-name anchor is skipped (`host/dt_fixup.c`), so iBoot's template is not rewritten
+  during handoff; `test_string_anchor_skipped_once_final_held` covers it.
+
 ### The network device checksums only the IP datagram, and says whether DHCP got through
 - A frame the guest leaves the checksum to the device (`F_CSUM`, on by default) can come with
   Ethernet padding past the IP datagram: `finish_checksum` summed the rest of the frame and put

@@ -441,6 +441,56 @@ int main(void) {
         if (cpu.asid_cid[7] != cid) printf("  FAIL big range dropped the whole address space\n"), failures++;
     }
 
+    /* An all-ASID TLBI of one page, and of a big range, drops the targets in each live address space's
+       cached code pages only: every space keeps its id, and the pages and address spaces outside the
+       TLBI keep their targets (xnu's VAALE1IS/VAAE1IS name nearly every single-page unmap). */
+    {
+        hv_cpu_reset(&cpu, &m);
+        cpu.tcr_el1 = 0;
+        uint64_t ra = alloc_table(), rb = alloc_table();
+        static const uint64_t vas[3] = {0x200004010ull, 0x200008010ull, 0x200004020ull}; /* page P, page Q, P again */
+        static HvBlock fake[3];
+        cpu.ttbr0_el1 = ra | 0x31ull << 48;
+        hv_ijc_switch(&cpu);
+        uint64_t sa = cpu.ijc_salt[0], cida = cpu.asid_cid[0x31];
+        for (int i = 0; i < 2; i++) { /* P and Q in space A */
+            fake[i] = (HvBlock){.va = vas[i], .flags = 0, .code = (uint32_t *)(uintptr_t)(0x1234 + i)};
+            hv_ijc_fill(&cpu, &fake[i]);
+        }
+        cpu.ttbr0_el1 = rb | 0x32ull << 48;
+        hv_ijc_switch(&cpu);
+        uint64_t sb = cpu.ijc_salt[0], cidb = cpu.asid_cid[0x32];
+        fake[2] = (HvBlock){.va = vas[2], .flags = 0, .code = (uint32_t *)(uintptr_t)0x1238};
+        hv_ijc_fill(&cpu, &fake[2]); /* P in space B */
+        uint64_t *tab = m.percpu[0].ijc;
+        hv_ijc_drop_va(&cpu, 0x200004010ull, -1);
+        checks += 5;
+        if (hv_ijc_lookup(tab, vas[0] ^ sa)) printf("  FAIL all-ASID page TLBI kept space A's target in the page\n"), failures++;
+        if (hv_ijc_lookup(tab, vas[1] ^ sa) == NULL) printf("  FAIL all-ASID page TLBI dropped space A's target in another page\n"), failures++;
+        if (hv_ijc_lookup(tab, vas[2] ^ sb)) printf("  FAIL all-ASID page TLBI kept space B's target in the page\n"), failures++;
+        if (cpu.asid_cid[0x31] != cida || cpu.asid_cid[0x32] != cidb) printf("  FAIL all-ASID page TLBI gave the spaces new ids\n"), failures++;
+        if (cpu.ijc_salt[0] != sb) printf("  FAIL all-ASID page TLBI started the user half over\n"), failures++;
+
+        /* A big all-ASID range: both spaces lose what is in it, and keep what is past it. */
+        uint64_t rin = 0x204000010ull, rout = 0x210000020ull; /* 0x200000000 + 64 MB, and past 128 MB */
+        HvBlock ba = {.va = rin, .flags = 0, .code = (uint32_t *)(uintptr_t)0x2000};
+        HvBlock bb = {.va = rin + 0x8000, .flags = 0, .code = (uint32_t *)(uintptr_t)0x2010};
+        HvBlock ca = {.va = rout, .flags = 0, .code = (uint32_t *)(uintptr_t)0x2020};
+        hv_ijc_fill(&cpu, &ba); /* B: in the range */
+        cpu.ttbr0_el1 = ra | 0x31ull << 48;
+        hv_ijc_switch(&cpu);
+        sa = cpu.ijc_salt[0];
+        hv_ijc_fill(&cpu, &bb); /* A: in the range */
+        hv_ijc_fill(&cpu, &ca); /* A: past it */
+        hv_ijc_drop_range(&cpu, 0x200000000ull, 128ull << 20, -1);
+        checks += 5;
+        if (hv_ijc_lookup(tab, bb.va ^ sa)) printf("  FAIL all-ASID range kept space A's target in it\n"), failures++;
+        if (hv_ijc_lookup(tab, ca.va ^ sa) == NULL) printf("  FAIL all-ASID range dropped space A's target past it\n"), failures++;
+        if (hv_ijc_lookup(tab, ba.va ^ sb)) printf("  FAIL all-ASID range kept space B's target in it\n"), failures++;
+        if (cpu.asid_cid[0x31] != cida || cpu.asid_cid[0x32] != cidb) printf("  FAIL all-ASID range gave the spaces new ids\n"), failures++;
+        if (cpu.ijc_salt[0] != sa) printf("  FAIL all-ASID range started the user half over\n"), failures++;
+    }
+
     /* EL1 at a low VA (iBootStage1/2 run at 0x700...): the branch cache keeps its entries in the EL1 tables under
        the kernel salt, even though bit 55 of the VA is clear; resolving, dropping by VA, by range and on a code
        change all take that half too. */
@@ -512,7 +562,17 @@ int main(void) {
             printf("  FAIL resolved low-VA EL1 target was not filled into the EL1 half\n");
             failures++;
         }
+        /* An eviction unlinks the block from the hash and bumps the front-cache epoch (the chunk
+           memory is handed out again). The slot just filled must then resolve nothing, not the
+           dropped block's code. */
         m.hash[h] = saved;
+        m.percpu[0].jc_epoch++;
+        void *gone = hv_ijc_resolve(&cpu, rva, HV_BLOCK_EL1, 0);
+        checks++;
+        if (gone) {
+            printf("  FAIL a front-cache slot from before an eviction resolved a dropped block\n");
+            failures++;
+        }
     }
 
     /* A code change drops the cached branch targets into its page (HV_IJC_PAGES): noted under one VA page when they
@@ -559,8 +619,9 @@ int main(void) {
 
     /* User return-table salts belong to the address space: a switch keeps each space's returns
        (the salt's top 16 bits are the ASID's cid), switching back restores the same salt, and a
-       user range flush bumps the generation (bits 47..32) for every process so no stale return
-       matches. An ASID drop gives the space a fresh id. */
+       page or range flush of one address space bumps only that space's generation; the current
+       process's salt is untouched until the next switch to it. An ASID drop gives the space a
+       fresh id. */
     {
         hv_cpu_reset(&cpu, &m);
         cpu.tcr_el1 = 0;
@@ -570,7 +631,6 @@ int main(void) {
         uint64_t sa = cpu.ret_salt[0], ca = cpu.asid_cid[0x31];
         checks++;
         if (ca == 0 || (sa >> 48) != ca) printf("  FAIL return salt: not tied to the ASID's id\n"), failures++;
-        uint64_t kg = (sa >> 32) & 0xffff;
         uint64_t ks = cpu.ret_salt[1];
         cpu.ttbr0_el1 = rb | 0x32ull << 48;
         hv_ijc_switch(&cpu);
@@ -583,24 +643,70 @@ int main(void) {
         checks++;
         if (cpu.ret_salt[0] != sa) printf("  FAIL return salt: switching back lost the process's entries\n"), failures++;
         hv_ijc_drop_range(&cpu, 0x200000000ull, 128ull << 20, 0x32); /* a range in a non-current space */
-        uint64_t sg = cpu.ret_salt[0];
-        checks += 2;
-        if ((sg >> 48) != (sa >> 48) || ((sg >> 32) & 0xffff) == kg)
-            printf("  FAIL return salt: a user range flush did not bump the generation\n"), failures++;
-        hv_ijc_drop_va(&cpu, 0x200000010ull, 0x32); /* a page in a non-current space */
-        uint64_t sp = cpu.ret_salt[0];
-        checks += 2;
-        if ((sp >> 48) != (sa >> 48) || ((sp >> 32) & 0xffff) == ((sg >> 32) & 0xffff))
-            printf("  FAIL return salt: a user page flush did not bump the generation\n"), failures++;
+        checks++;
+        if (cpu.ret_salt[0] != sa) printf("  FAIL return salt: a non-current range flush moved the current process's salt\n"), failures++;
         cpu.ttbr0_el1 = rb | 0x32ull << 48;
         hv_ijc_switch(&cpu);
+        uint64_t sg = cpu.ret_salt[0];
+        checks += 2;
+        if ((sg >> 48) != (sb >> 48) || ((sg >> 32) & 0xffff) == ((sb >> 32) & 0xffff))
+            printf("  FAIL return salt: a range flush did not bump the space's generation\n"), failures++;
+        cpu.ttbr0_el1 = ra | 0x31ull << 48;
+        hv_ijc_switch(&cpu);
+        hv_ijc_drop_va(&cpu, 0x200000010ull, 0x32); /* a page in a non-current space */
+        checks++;
+        if (cpu.ret_salt[0] != sa) printf("  FAIL return salt: a non-current page flush moved the current process's salt\n"), failures++;
+        cpu.ttbr0_el1 = rb | 0x32ull << 48;
+        hv_ijc_switch(&cpu);
+        uint64_t sp = cpu.ret_salt[0];
+        checks += 2;
+        if ((sp >> 48) != (sb >> 48) || ((sp >> 32) & 0xffff) == ((sg >> 32) & 0xffff))
+            printf("  FAIL return salt: a page flush did not bump the space's generation\n"), failures++;
         cpu.ttbr0_el1 = ra | 0x31ull << 48;
         hv_ijc_switch(&cpu);
         checks++;
-        if (cpu.ret_salt[0] != sp) printf("  FAIL return salt: switch restored a flushed generation\n"), failures++;
+        if (cpu.ret_salt[0] != sa) printf("  FAIL return salt: switch restored a flushed generation\n"), failures++;
+        uint64_t sr = cpu.ret_salt[0];
+        hv_tlb_flush_va_range(&cpu, 0x200000000ull, 64ull << 14, 0x31); /* 64 pages: one bump, not 64 */
+        uint64_t sr2 = cpu.ret_salt[0];
+        checks += 2;
+        if ((sr2 >> 48) != (sr >> 48) || ((sr2 >> 32) & 0xffff) != (((sr >> 32) & 0xffff) + 1))
+            printf("  FAIL return salt: a 64-page range did not bump the generation exactly once\n"), failures++;
+        hv_ijc_drop_va(&cpu, 0x200000010ull, -1); /* every address space: one global generation */
+        uint64_t sg2 = cpu.ret_salt[0];
+        checks += 2;
+        if ((sg2 >> 48) != (sa >> 48) || (sg2 >> 32) != (sr2 >> 32) || (uint32_t)sg2 == (uint32_t)sr2)
+            printf("  FAIL return salt: an all-address-space page flush did not bump the global generation alone\n"), failures++;
         hv_ijc_drop_asid(&cpu, 0x31);
         checks++;
-        if (cpu.ret_salt[0] == sp || !(cpu.ret_salt[0] >> 48)) printf("  FAIL return salt: ASID drop kept the old salt\n"), failures++;
+        if (cpu.ret_salt[0] == sg2 || !(cpu.ret_salt[0] >> 48)) printf("  FAIL return salt: ASID drop kept the old salt\n"), failures++;
+        cpu.ttbr0_el1 = rb | 0x32ull << 48;
+        hv_ijc_switch(&cpu);
+        uint64_t sb2 = cpu.ret_salt[0];
+        checks += 2;
+        if ((sb2 >> 32) != (sp >> 32) || (uint32_t)sb2 != (uint32_t)sg2)
+            printf("  FAIL return salt: switching back after an all-address-space drop kept the old global generation\n"), failures++;
+    }
+
+    /* An all-address-space drop from another CPU's thread bumps one global generation for the
+       target, whatever number of process ids it has given out (it used to walk them all, and
+       past 8192 left the drop to the target as a posted TLBI). */
+    {
+        static HvCpu cpu8;
+        hv_cpu_reset_index(&cpu8, &m, 1);
+        uint64_t r = alloc_table();
+        cpu8.ttbr0_el1 = r | 0x21ull << 48;
+        cpu8.tcr_el1 = 16 | 2u << 14 | 5ull << 32;
+        hv_ijc_switch(&cpu8);
+        uint64_t s0 = cpu8.ret_salt[0];
+        cpu8.next_cid = 0xffff;
+        checks++;
+        if (hv_tlbi_drop_remote_va(&cpu8, 0x800000000ull, -1) != 1)
+            printf("  FAIL remote all-ASID drop past 8192 ids was left to the target\n"), failures++;
+        checks += 2;
+        uint64_t s1 = cpu8.ret_salt[0];
+        if ((s1 >> 48) != (s0 >> 48) || (s1 >> 32) != (s0 >> 32) || (uint32_t)s1 == (uint32_t)s0)
+            printf("  FAIL remote all-ASID drop did not bump the global generation in place\n"), failures++;
     }
 
     /* A user mapping's translation anchor: the descent from a block's page finds the bottom of
@@ -663,6 +769,61 @@ int main(void) {
         if (hv_anchor_for_block(&cpu, image_text, 1) != a1)
             printf("  FAIL anchor: the kernel anchor shadowed a user mapping\n"), failures++;
         m.text_anchor = 0;
+        /* The registry holds more than the first 24 mappings of a boot: the 2026-12-28 log filled
+           that first table with early tiny segments and left the shared cache and every desktop
+           mapping unanchored. */
+        const uint64_t many = 0x0000002000000000ull;
+        for (int i = 0; i < 26; i++) {
+            uint64_t b = many + (uint64_t)i * 0x8000;
+            map(r, 14, 48, b, 3, (pa + 0x100000 + (uint64_t)i * 0x4000) | PAGE | AF | AP(1), 0);
+            checks++;
+            if (hv_anchor_for_block(&cpu, b, 1) != b)
+                printf("  FAIL anchor: mapping %d did not anchor\n", i), failures++;
+        }
+        uint64_t last = many + 25ull * 0x8000;
+        checks++;
+        if (hv_map_anchor_lookup(&m, last + 0x1000, 1) != last)
+            printf("  FAIL anchor: a mapping past the old 24-slot registry is not found\n"), failures++;
+        /* A page whose access flag xnu cleared is still part of the run: the descent steps over it,
+           and finds the dyld_v1 magic on an aged page too, so the shared cache is pinned. The
+           2026-12-28 Sequoia log filled all 2048 slots with one-page anchors and pinned none. */
+        const uint64_t shared = 0x0000003000000000ull;
+        memcpy(zva_ram, "dyld_v1", 7);
+        map(r, 14, 48, shared, 3, 0xA0000000ull | PAGE | AP(1), 0);
+        map(r, 14, 48, shared + (1ull << 14), 3, 0xB0000000ull | PAGE | AP(1), 0);
+        map(r, 14, 48, shared + 2 * (1ull << 14), 3, 0xB0004000ull | PAGE | AF | AP(1), 0);
+        uint64_t top_shared = shared + 2 * (1ull << 14);
+        checks++;
+        if (hv_anchor_for_block(&cpu, top_shared, 1) != shared)
+            printf("  FAIL anchor: an access-flag-clear page split the shared cache run\n"), failures++;
+        checks++;
+        if (!hv_anchor_pinned(&m, top_shared))
+            printf("  FAIL anchor: the shared cache header on an access-flag-clear page was not pinned\n"), failures++;
+        /* The dyld shared cache's pages fault in lazily on Sequoia: the tables between a block's
+           page and the dyld_v1 header are holes, so the descent steps over them inside the
+           shared region and pins the header's extent -- the 2026-12-28 log's shared anchors
+           were all one page and none pinned. */
+        const uint64_t sh_base = 0x180008000ull;   /* two pages above the shared window's bottom */
+        const uint64_t sh_perm = sh_base + 2 * (1ull << 14); /* present, but not readable at EL0 */
+        const uint64_t sh_top = sh_base + 3 * (1ull << 14);
+        map(r, 14, 48, sh_base, 3, 0xA0000000ull | PAGE | AP(1), 0); /* AF clear, carries dyld_v1 */
+        map(r, 14, 48, sh_perm, 3, 0xB0000000ull | PAGE | AF | AP(2), 0);
+        map(r, 14, 48, sh_top, 3, 0xB0004000ull | PAGE | AF | AP(1), 0);
+        checks++;
+        if (hv_anchor_for_block(&cpu, sh_top, 1) != sh_base)
+            printf("  FAIL anchor: the descent did not cross lazy pages to the shared cache header\n"), failures++;
+        checks++;
+        if (!hv_anchor_pinned(&m, sh_top))
+            printf("  FAIL anchor: the lazily mapped shared cache extent was not pinned\n"), failures++;
+        /* A block above the extent walks through the holes to it and grows it. */
+        const uint64_t sh_above = sh_base + 5 * (1ull << 14);
+        map(r, 14, 48, sh_above, 3, 0xB0008000ull | PAGE | AF | AP(1), 0);
+        checks++;
+        if (hv_anchor_for_block(&cpu, sh_above, 1) != sh_base)
+            printf("  FAIL anchor: a block above the shared cache extent lost its base\n"), failures++;
+        checks++;
+        if (!hv_anchor_pinned(&m, sh_above) || hv_map_anchor_lookup(&m, sh_above + 0x1000, 1) != sh_base)
+            printf("  FAIL anchor: the shared cache extent did not grow and stay pinned\n"), failures++;
     }
 
     /* A code change unchains the exits from other pages chained into its page, and only those: each page's are a list
@@ -1914,6 +2075,113 @@ int main(void) {
         memcpy(iboot + 0x6c000 + 0x300, "mBoot-20457.61.4", 16);
         memset(fr, 0, sizeof free_init);
         memset(kc, 0, sizeof kcache_init);
+    }
+
+    /* ASIDE1 names one address space: the live user TLB holds only the running space's entries, so
+       an ASIDE1 for another ASID must leave them alone (it still drops that ASID's stash, walks and
+       branch-cache targets); an ASIDE1 for the running space drops them. It used to flush every
+       live user entry for any ASID. */
+    {
+        static HvMachine ma;
+        static HvCpu ca, unused;
+        checks++;
+        if (hv_machine_init(&ma, 1u << 20) != 0) printf("  FAIL ASIDE1 scope: machine\n"), failures++;
+        else {
+            hv_cpu_reset_index(&ca, &ma, 0);
+            hv_cpu_reset_index(&unused, &ma, 1);
+            (void)unused;
+            ca.tcr_el1 = 0; /* ASIDs live in TTBR0 (TCR.A1 clear) */
+            ca.ttbr0_el1 = (0x31ull << 48) | 0x80000000ull;
+            hv_ijc_switch(&ca);
+            const uint64_t va = 0x100004000ull;
+            HvTlbEntry *e = hv_tlb_ent(&ca, (uint32_t)(va >> HV_TLB_PAGE_BITS) & (HV_TLB_SIZE - 1), 0);
+            e->read_tag = va - HV_TLB_ADJ;
+            e->addend = 0;
+            e->write_tag = HV_TLB_INVALID;
+            e->exec_tag = HV_TLB_INVALID;
+            ca.user_fills[0] = hv_tlb_code((uint32_t)(va >> HV_TLB_PAGE_BITS) & (HV_TLB_SIZE - 1), 0);
+            ca.nuser_fills = 1;
+            HvPerCpu *p = ca.pc_state;
+            p->stash[0].ttbr0 = (0x42ull << 48) | 0x4000ull;
+            p->stash[0].n = 1;
+            p->stash[0].gen = 0;
+            p->stash[0].saved_gen = 0;
+            p->stash[0].used = 1;
+            p->stash[0].ent[0] = (HvTlbEntry){.read_tag = 0x200004000ull - HV_TLB_ADJ, .write_tag = HV_TLB_INVALID,
+                                              .exec_tag = HV_TLB_INVALID};
+            ca.el = 1;
+            ca.x[1] = 0x42ull << 48; /* tlbi aside1is, x1: another address space */
+            hv_sysreg_sys(&ca, 0xd5088141u, 0);
+            checks++;
+            if (e->read_tag == HV_TLB_INVALID)
+                printf("  FAIL ASIDE1: the running space's live entry was dropped by another ASID's TLBI\n"), failures++;
+            checks++;
+            if (p->stash[0].gen == p->stash[0].saved_gen)
+                printf("  FAIL ASIDE1: the named ASID's stashed entries were not dropped\n"), failures++;
+            ca.x[1] = 0x31ull << 48; /* the running space's own ASIDE1 */
+            hv_sysreg_sys(&ca, 0xd5088141u, 0);
+            checks++;
+            if (e->read_tag != HV_TLB_INVALID)
+                printf("  FAIL ASIDE1: the running space's own TLBI kept its live entry\n"), failures++;
+            hv_machine_free(&ma);
+        }
+    }
+
+    /* HV_TLBI_DEFER: a broadcast TLBI's acknowledgement wait is deferred to the guest DSB. Two
+       TLBIs post onto the same list (one wait); hv_tlbi_sync_pending drains it; with the knob off
+       the wait happens at the TLBI itself and leaves nothing pending. */
+    {
+        static HvMachine mb;
+        static HvCpu pa, pb;
+        int saved = hv_knob[HV_K_TLBIDEFER];
+        checks++;
+        if (hv_machine_init(&mb, 1u << 20) != 0) printf("  FAIL TLBI defer: machine\n"), failures++;
+        else {
+            hv_cpu_reset_index(&pa, &mb, 0);
+            hv_cpu_reset_index(&pb, &mb, 1);
+            pa.tcr_el1 = 0;
+            pa.ttbr0_el1 = 0x11ull << 48;
+            hv_ijc_switch(&pa);
+            pb.tcr_el1 = 0;
+            pb.ttbr0_el1 = 0x22ull << 48;
+            hv_ijc_switch(&pb);
+            __atomic_store_n(&pb.pc_state->tlb_live, 0, __ATOMIC_SEQ_CST); /* parked: a sync costs nothing */
+            mb.stats_interval = 1000000;
+            hv_knob[HV_K_TLBIDEFER] = 1;
+            pa.el = 1;
+            pa.x[1] = 0x22ull << 48;
+            hv_sysreg_sys(&pa, 0xd5088141u, 0); /* tlbi aside1is: posted to CPU 1, wait deferred */
+            checks += 3;
+            if (pa.tlbi_pend != pa.npend_sync || pa.npend_sync == 0)
+                printf("  FAIL TLBI defer: the posted wait was not recorded (%llu, %llu)\n",
+                       (unsigned long long)pa.tlbi_pend, (unsigned long long)pa.npend_sync), failures++;
+            if (pb.pc_state->nreq == 0)
+                printf("  FAIL TLBI defer: the broadcast was not posted to the other CPU\n"), failures++;
+            HvStats st;
+            hv_stats_total(&mb, &st);
+            if (st.tlbi_deferred == 0)
+                printf("  FAIL TLBI defer: tlbi_deferred not counted\n"), failures++;
+            uint32_t n1 = pa.npend_sync;
+            hv_sysreg_sys(&pa, 0xd5088141u, 0); /* a second TLBI batches onto the same list */
+            checks++;
+            if (pa.npend_sync != n1 + 1)
+                printf("  FAIL TLBI defer: a second TLBI was not batched (%u -> %u)\n", n1, pa.npend_sync), failures++;
+            hv_tlbi_sync_pending(&pa);
+            checks++;
+            if (pa.tlbi_pend != 0 || pa.npend_sync != 0)
+                printf("  FAIL TLBI defer: hv_tlbi_sync_pending left the list non-empty\n"), failures++;
+            hv_cpu_process_requests(&pb); /* the parked CPU catches up when it runs */
+            pb.pc_state->nreq = 0;
+            pb.pc_state->req_flags = 0;
+            hv_knob[HV_K_TLBIDEFER] = 0;
+            hv_sysreg_sys(&pa, 0xd5088141u, 0);
+            checks++;
+            if (pa.tlbi_pend != 0 || pa.npend_sync != 0)
+                printf("  FAIL TLBI defer: with the knob off something stayed pending\n"), failures++;
+            hv_knob[HV_K_TLBIDEFER] = saved;
+            mb.stats_interval = 0;
+            hv_machine_free(&mb);
+        }
     }
 
     printf("%d checks, %d failures\n", checks, failures);

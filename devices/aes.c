@@ -124,13 +124,31 @@ void hv_aes_dump_panic(HvAes *a) {
 
 static void update_irq(HvAes *a) {
     int level = (a->irq_status & a->irq_enable) != 0;
-    if (level != a->irq_line) aes_ring_io(a, 'I', 0, (uint32_t)level);
+    if (level == a->irq_line) return; /* the GIC already has this level: no rescan under its lock */
+    aes_ring_io(a, 'I', 0, (uint32_t)level);
     a->irq_line = level;
     hv_gicv3_set_irq(a->gic, a->intid, level);
 }
 
 static int has_payload(HvAes *a, uint32_t words) {
     return a->fifo_idx >= words + 1;
+}
+
+static void drop_cryptors(HvAes *a, uint32_t ctx) {
+    for (int enc = 0; enc < 2; enc++)
+        for (int cbc = 0; cbc < 2; cbc++)
+            if (a->cryptor[ctx][enc][cbc]) {
+                CCCryptorRelease((CCCryptorRef)a->cryptor[ctx][enc][cbc]);
+                a->cryptor[ctx][enc][cbc] = NULL;
+            }
+}
+
+void hv_aes_free(HvAes *a) {
+    if (!a) return;
+    drop_cryptors(a, 0);
+    drop_cryptors(a, 1);
+    free(a->tmp);
+    free(a);
 }
 
 static int cmd_key(HvAes *a) {
@@ -148,14 +166,23 @@ static int cmd_key(HvAes *a) {
             seen |= 1u << sel;
             fprintf(stderr, "hengevm: aes: key select %u (cmd %08x)%s\n", sel, cmd, sel <= 3 ? "" : " not modelled");
         }
-        if (sel <= 3) a->key[ctx] = builtin(sel);
+        if (sel <= 3) {
+            HvAesKey bk = builtin(sel);
+            if (a->key[ctx].len != bk.len || memcmp(a->key[ctx].key, bk.key, bk.len) != 0) {
+                a->key[ctx] = bk;
+                drop_cryptors(a, ctx);
+            }
+        }
         return 1;
     }
     uint32_t len = key_lens[(cmd >> 22) & 3];
     if (len > sizeof a->key[ctx].key) return 1;
     if (!has_payload(a, len / 4)) return 0; /* wait for the key words */
-    memcpy(a->key[ctx].key, &a->fifo[1], len);
-    a->key[ctx].len = len;
+    if (a->key[ctx].len != len || memcmp(a->key[ctx].key, &a->fifo[1], len) != 0) {
+        memcpy(a->key[ctx].key, &a->fifo[1], len);
+        a->key[ctx].len = len;
+        drop_cryptors(a, ctx);
+    }
     return 1;
 }
 
@@ -183,11 +210,45 @@ static int cmd_data(HvAes *a) {
                                (unsigned long long)src, (unsigned long long)dst, len);
         return 1;
     }
-    uint8_t *tmp = malloc(len ? len : 1);
+    if (!len) return 1;
+    if (len & 15) { /* a cached CCCryptorRef keeps a partial block for the next call: refuse, as CCCrypt did */
+        if (a->m->log) fprintf(stderr, "hengevm: aes: unaligned length %u\n", len);
+        return 1;
+    }
     size_t moved = 0;
-    CCCryptorStatus st = CCCrypt(a->encrypt ? kCCEncrypt : kCCDecrypt, kCCAlgorithmAES, a->cbc ? 0 : kCCOptionECBMode,
-                                 k->key, k->len, a->cbc ? (const void *)a->iv[iv_ctx] : NULL, in, len, tmp, len,
-                                 &moved);
+    /* The cipher cannot write over bytes it has not read yet. A command whose source and destination
+       do not overlap writes straight into the guest's destination (no copy at all); an in-place or
+       overlapping one goes through a scratch buffer kept on the device instead of a malloc/free
+       per command. */
+    uint8_t *dstp = out;
+    uintptr_t in_a = (uintptr_t)in, out_a = (uintptr_t)out;
+    int overlap = in_a < out_a + len && out_a < in_a + len;
+    if (overlap) {
+        if (a->tmp_cap < len) {
+            uint8_t *n = realloc(a->tmp, len);
+            if (!n) {
+                if (a->m->log) fprintf(stderr, "hengevm: aes: no memory for a %u-byte command\n", len);
+                return 1;
+            }
+            a->tmp = n;
+            a->tmp_cap = len;
+        }
+        dstp = a->tmp;
+    }
+    int enc = a->encrypt ? 1 : 0, cbc = a->cbc ? 1 : 0;
+    CCCryptorRef ref = (CCCryptorRef)a->cryptor[key_ctx][enc][cbc];
+    CCCryptorStatus st = kCCSuccess;
+    if (!ref) {
+        st = CCCryptorCreate(enc ? kCCEncrypt : kCCDecrypt, kCCAlgorithmAES, cbc ? 0 : kCCOptionECBMode,
+                             k->key, k->len, cbc ? (const void *)a->iv[iv_ctx] : NULL, &ref);
+        if (st == kCCSuccess) a->cryptor[key_ctx][enc][cbc] = (void *)ref;
+    } else if (cbc) {
+        st = CCCryptorReset(ref, a->iv[iv_ctx]);
+    }
+    if (st == kCCSuccess) {
+        moved = 0;
+        st = CCCryptorUpdate(ref, in, len, dstp, len, &moved);
+    }
     if (st == kCCSuccess) {
         /* The CBC chaining register is the last ciphertext block once the job is done, as the engine's
            IV is on the real hardware: `STORE_IV` (cmd_store_iv) hands it to the guest, and a caller that
@@ -196,11 +257,11 @@ static int cmd_data(HvAes *a) {
            wrote before the job, and the next chunk of a chained CBC job starts on the wrong chain. */
         if (a->cbc && len >= 16) {
             /* Before the copy: an in-place job (src == dst) has overwritten the ciphertext by then. */
-            memcpy(a->iv[iv_ctx], a->encrypt ? tmp + len - 16 : in + len - 16, 16);
+            memcpy(a->iv[iv_ctx], a->encrypt ? dstp + len - 16 : in + len - 16, 16);
         }
-        memcpy(out, tmp, len), hv_dma_written(a->m, dst, len);
+        if (dstp != out) memcpy(out, dstp, len);
+        hv_dma_written(a->m, dst, len);
     } else if (a->m->log) fprintf(stderr, "hengevm: aes: cipher failed (%d), length %u\n", (int)st, len);
-    free(tmp);
     return 1;
 }
 
@@ -215,7 +276,9 @@ static int cmd_store_iv(HvAes *a) {
 
 static void fifo_process(HvAes *a) {
     if (!a->fifo_idx) return;
-    if (a->m->log >= 1 && getenv("HENGEVM_AES_LOG"))
+    static int aes_log = -1;
+    if (aes_log < 0) aes_log = getenv("HENGEVM_AES_LOG") != NULL;
+    if (a->m->log >= 1 && aes_log)
         fprintf(stderr, "hengevm: aes cmd %x (word %u of command %08x)\n", a->fifo[0] >> CMD_SHIFT, a->fifo_idx, a->fifo[0]);
     int done;
     switch (a->fifo[0] >> CMD_SHIFT) {
@@ -310,6 +373,7 @@ HvAes *hv_aes_create(HvMachine *m, HvGic *gic, uint64_t pa1, uint64_t pa2, int i
     a->status = 0x3f80; /* QEMU's reset values */
     a->q_status = 2;
     hv_machine_add_mmio(m, pa1, 0x4000, a, aes1_read, aes1_write, "aes");
+    m->mmio[m->nmmio - 1].fast_read = hv_aes_fast_read; /* status reads without the helper's SIMD save */
     hv_machine_add_mmio(m, pa2, 0x4000, a, aes2_read, aes2_write, "aes2");
     return a;
 }

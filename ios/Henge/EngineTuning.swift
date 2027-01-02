@@ -84,6 +84,18 @@ enum EngineTuning {
             Knob(name: "HV_UNIT", title: "Translate a page's block starts together",
                  detail: "A user page's other plausible block starts are translated in one pass, with the page's own branches linked directly between its blocks instead of through the dispatcher.",
                  on: "1", off: "0", defaultOn: true),
+            Knob(name: "HV_AOT", title: "Place a page's cached starts ahead",
+                 detail: "When a page is first translated, its other plausible block starts are placed from the translation cache before the Mac asks for them, instead of only being recorded: after the page's first touch, a return or an indirect branch into the same code finds its block already in the cache. Covers what the page-unit pass does not (an unanchored mapping, a trace or a verbose run, a region without a unit array). Needs the translation cache.",
+                 on: "1", off: "0", defaultOn: true),
+            Knob(name: "HV_ASYNC", title: "Place a page's starts off the CPU thread",
+                 detail: "Runs that page pass (the unit pass, or the cached starts the switch above places) on a worker thread at utility class instead of on the Mac's own CPU thread, so an app launch does not stall the vCPU while a page's other starts are placed. The blocks and words are the same; a pass the worker has not reached yet still translates each block on demand.",
+                 on: "1", off: "0", defaultOn: true),
+            Knob(name: "HV_JIT_IMAGE", title: "Keep the placed code across boots",
+                 detail: "Saves what the code cache placed at the end of a session -- each block's words at the offsets they were written to -- and puts it back when the Mac's kernel has been found, so a block that was placed last session is in the cache this one without being placed again. Exits that cannot be re-chained this boot stay on their stubs, and a block whose page no longer holds the bytes it was made from is left to its plan. Needs the translation cache.",
+                 on: "1", off: "0", defaultOn: true),
+            Knob(name: "HV_OUTLINE", title: "Keep the hot sequences in shared thunks",
+                 detail: "A return's lookup, a call's return-table store, an indirect branch's lookup and the dispatcher exit now branch to shared routines at the start of each 1 MB chunk of translated code instead of carrying their own copy of the words: blocks are smaller (more translated code fits in the same code cache and pinned tier) and the extra branch is the price. Off keeps the older, larger inline form.",
+                 on: "15", off: "0", defaultOn: true),
         ]),
         KnobSection(title: "Memory and TLB", symbol: "memorychip", knobs: [
             Knob(name: "HV_WC", title: "Remember page-table walks",
@@ -102,8 +114,11 @@ enum EngineTuning {
                  detail: "A code change drops only the written page's branch-cache targets, not every CPU's cache.",
                  on: "1", off: "0", defaultOn: true),
             Knob(name: "HV_SWITCH_FLUSH", title: "Skip the flush after a process switch",
-                 detail: "xnu sends a local TLBI VMALLE1 after nearly every process switch; this leaves it out, so the process's TLB entries, cached walks and branch-cache targets survive the switch. The skip is checked: one flush in 128 is verified against the page tables first, and the flush is done when any entry it kept is out of date.",
-                 on: "2", off: "0", defaultOn: true),
+                 detail: "xnu sends a local TLBI VMALLE1 after nearly every process switch; this leaves it out, so the process's TLB entries, cached walks and branch-cache targets survive the switch. The skip is checked: one flush in 128 is verified against the page tables first, and the flush is done when any entry it kept is out of date. Flushes up to 500 us after the switch are also left out when they are at a kernel PC already seen right after a switch.",
+                 on: "3", off: "0", defaultOn: true),
+            Knob(name: "HV_TLBI_DEFER", title: "Wait for remote TLBIs at the barrier",
+                 detail: "A broadcast TLBI is acknowledged by the other CPUs at the DSB after it, as the architecture specifies, instead of at the TLBI instruction: a run of TLBIs waits once and the round trip overlaps the instructions in between. A DSB with nothing pending is a single inline test.",
+                 on: "1", off: "0", defaultOn: true),
         ]),
         KnobSection(title: "Code cache", symbol: "chevron.left.forwardslash.chevron.right", knobs: [
             // hv-revive-ab's own knob: the branch's engine has it, so the branch's screen has to,
@@ -113,6 +128,9 @@ enum EngineTuning {
                  on: "1", off: "0", defaultOn: true),
             Knob(name: "HV_EVICT_OWN", title: "Skip chains that die with their segment",
                  detail: "Leaves the chains whose site is in the segment being dropped.",
+                 on: "1", off: "0", defaultOn: true),
+            Knob(name: "HV_EVICT_INC", title: "Read the eviction's own incoming list",
+                 detail: "Each code-cache segment keeps the list of exits other segments chained into it, filled as the chains are made, so taking the segment back reads that list instead of walking every exit slot's tag byte, and answers with the few real incoming exits.",
                  on: "1", off: "0", defaultOn: true),
             Knob(name: "HV_SMC_FINE", title: "Keep code on a page whose data changed",
                  detail: "Drops a page only when the write landed on instructions, or after 2048 such writes.",
@@ -176,7 +194,7 @@ enum EngineTuning {
                  on: "1", off: "0", defaultOn: true),
         ], choices: [
             Choice(name: "HV_QOS", title: "The Mac's CPU threads' class",
-                   detail: "The scheduling class the Mac's CPU threads run at. User interactive asks iOS to keep them on the performance cores; user initiated lets iOS park one on an efficiency core when there are more Mac CPUs than the device has.",
+                   detail: "The scheduling class the Mac's CPU threads run at. User interactive keeps the Mac's CPUs on the performance cores up to their number; any further CPUs run at user initiated, so iOS parks them on efficiency cores instead of time-sharing a performance core with another CPU (a 4th CPU on a 3-performance-core iPad). User initiated runs every Mac CPU at that class; system default uses the default class.",
                    defaultValue: "ui",
                    options: [
                        Choice.Option(label: "User interactive", value: "ui"),
@@ -267,13 +285,10 @@ enum EngineTuning {
     }
 
     static let defaults: [String: String] = [
-        // 60, not 120: every frame macOS draws is emulated and replayed, so 120 Hz
-        // halves the CPU left for apps for animation few will notice.
         "HV_HZ": "60",         // the refresh rate macOS is told its display has
         "HV_WFI_SPIN": "0",    // microseconds an idle CPU watches for work before sleeping
         "HV_FLUSH": "2",       // disk flush: F_BARRIERFSYNC, ordered but without a full fsync
-        // An iPad measured 11% more frames with grouped accesses (one TLB check for several on one register, issue #164).
-        "HV_GROUPS": "1",
+        "HV_GROUPS": "1",      // one TLB check for several accesses on one register
         "HV_STATS": "0",       // seconds between engine stats lines in the log; 0 = off (a diagnostic: turn it on for a run that has to be read)
         "HV_STATS_HASH": "0",  // 1 also walks the full translated-block table on the guest CPU thread
         "HV_SCROLL_TRACE": "0", // 1 records displayed frame gaps and kernel scan time during hardware scrolling

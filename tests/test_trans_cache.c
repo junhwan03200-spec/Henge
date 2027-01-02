@@ -192,6 +192,42 @@ int main(void) {
         hv_trans_cache_free(&cc);
     }
 
+    /* One-page anchors: a mapping's anchor is its single 16 KB page, so entry_iv is the in-page
+       offset for every page's plans at that offset. The content key carries a fingerprint of the
+       first words, so 160 different code pages at one offset each stay findable (without it the
+       oldest past the chain cap of 128 were lost) and a page not cached misses at once. */
+    {
+        enum { NP = 160 };
+        HvTransCache pc;
+        CHECK(hv_trans_cache_init(&pc, NP + 16, 1 << 20) == 0);
+        HvTransCachePlan q = sample_plan();
+        static uint32_t code[NP][5];
+        for (int i = 0; i < NP; i++) {
+            code[i][0] = 0x90000000u + (uint32_t)i;
+            code[i][1] = 0x14000002u;
+            code[i][2] = 0x35000015u;
+            code[i][3] = 0x91000007u;
+            code[i][4] = 0x14000001u;
+            HvTransCacheEntry x = { .va = 0x1000000ull + (uint64_t)i * 0x4000 + 0x100,
+                                    .pa = 0x2000000ull + (uint64_t)i * 0x4000 + 0x100,
+                                    .flags = 1, .ninsns = 5, .hash = hv_trans_cache_hash(code[i], sizeof code[i]),
+                                    .anchor = 0x1000000ull + (uint64_t)i * 0x4000 };
+            hv_trans_cache_entry_set_fp(&x, hv_trans_cache_code_fp(code[i], 4));
+            CHECK(hv_trans_cache_add_plan(&pc, &x, &q) == 0);
+        }
+        uint32_t n = 0;
+        for (int i = 0; i < NP; i++) {
+            uint64_t va = 0x1000000ull + (uint64_t)i * 0x4000 + 0x100;
+            uint64_t anchor = 0x1000000ull + (uint64_t)i * 0x4000;
+            CHECK(hv_trans_cache_find_content(&pc, va, 1, code[i], 5, &n, anchor, NULL) == i && n == 5);
+        }
+        uint32_t fresh[5] = { 0x9f000000u, 0x14000002u, 0x35000015u, 0x91000007u, 0x14000001u };
+        CHECK(hv_trans_cache_find_content(&pc, 0x1000000ull + (uint64_t)NP * 0x4000 + 0x100, 1, fresh, 5, &n,
+                                          0x1000000ull + (uint64_t)NP * 0x4000, NULL) == -1);
+        CHECK(hv_trans_cache_code_fp(NULL, 0) != 0 && hv_trans_cache_code_fp(code[0], 4) != 0);
+        hv_trans_cache_free(&pc);
+    }
+
     /* a file from another emitter is refused whole */
     HvTransCache c3;
     memset(&c3, 0, sizeof c3);
@@ -248,7 +284,9 @@ int main(void) {
     CHECK(hv_trans_cache_load(&c3, tmp_path()) == -1);
     hv_trans_cache_free(&c3);
 
-    /* corrupt: a plan that does not parse (its length made too short) is refused whole */
+    /* corrupt: a plan that does not parse (its length made too short) is skipped, not refused:
+        the load no longer reads every plan (that faulted the whole file in), so the bad plan is
+        answered -1 when the replay asks for it, and the block translates. */
     CHECK(hv_trans_cache_init(&c, 2, 1 << 12) == 0);
     c.fingerprint = 7;
     CHECK(hv_trans_cache_add_plan(&c, &z, &p) == 0);
@@ -267,7 +305,10 @@ int main(void) {
     }
     CHECK(hv_trans_cache_init(&c3, 0, 0) == 0);
     c3.fingerprint = 7;
-    CHECK(hv_trans_cache_load(&c3, tmp_path()) == -1);
+    CHECK(hv_trans_cache_load(&c3, tmp_path()) == 0);
+    CHECK(c3.count == 1);
+    HvTransCachePlan bad_plan;
+    CHECK(hv_trans_cache_plan(&c3, 0, &bad_plan) == -1);   /* the replay skips it and translates */
     hv_trans_cache_free(&c3);
 
     /* arena full: the plan is not added and the count does not move */
@@ -298,7 +339,9 @@ int main(void) {
     hv_trans_cache_set_used(&c, 0, 1); /* what replay_fill marks */
     HvTransCacheEntry extra = { .va = 0xabcdef0, .pa = 0x1234560, .flags = 2, .ninsns = 5, .hash = 99 };
     CHECK(hv_trans_cache_add_plan(&c, &extra, &p) == 0);
-    CHECK(c.count < filled && c.evicted > 0 && c.arena_len <= c.arena_capacity);
+    /* The table had room, so the dropped plans' entries stay, plan-less: the count holds (plus the
+       one plan that asked), what dropped is the tombstones, and the arena has its bytes back. */
+    CHECK(c.count == filled + 1 && c.evicted > 0 && c.tombstones > 0 && c.arena_len <= c.arena_capacity);
     int kept = 0, newest = 0;
     for (size_t i = 0; i < c.count; i++) {
         if (c.entries[i].va == replayed_va) kept = 1;
@@ -805,6 +848,51 @@ int main(void) {
             hv_trans_cache_free(&g);
             remove(gated_file);
         }
+        /* one-page anchors in the spill: 100 plans of different code pages at the same in-page
+           offset share the invariant key; the fingerprint in the directory key keeps each in its
+           own probe window instead of evicting the others out of the 64-slot one. */
+        {
+            static char fpfile[280], fpspill[296];
+            snprintf(fpfile, sizeof fpfile, "%shenge-trans-cache-test-fp", fixture_root());
+            snprintf(fpspill, sizeof fpspill, "%s.spill", fpfile);
+            remove(fpspill);
+            HvTransCache fs;
+            CHECK(hv_trans_cache_init(&fs, 4, 4096) == 0);
+            fs.fingerprint = hv_trans_cache_fingerprint(NULL, 0, "spill", 5);
+            CHECK(hv_trans_cache_spill(&fs, fpfile, 8) == 0);
+            HvTransCachePlan q = sample_plan();
+            enum { SFN = 100 };
+            static uint32_t sc[SFN][5];
+            for (int i = 0; i < SFN; i++) {
+                sc[i][0] = 0x91000000u + (uint32_t)i;
+                sc[i][1] = 0x14000002u;
+                sc[i][2] = 0x35000015u;
+                sc[i][3] = 0x91000007u;
+                sc[i][4] = 0x14000001u;
+                HvTransCacheEntry x = { .va = 0x3000000ull + (uint64_t)i * 0x4000 + 0x80,
+                                        .pa = 0x4000000ull + (uint64_t)i * 0x4000 + 0x80,
+                                        .flags = 1, .ninsns = 5, .hash = hv_trans_cache_hash(sc[i], sizeof sc[i]),
+                                        .anchor = 0x3000000ull + (uint64_t)i * 0x4000 };
+                hv_trans_cache_entry_set_fp(&x, hv_trans_cache_code_fp(sc[i], 4));
+                CHECK(hv_trans_cache_spill_put(&fs, &x, &q) == 0);
+            }
+            for (int i = 0; i < SFN; i++) {
+                HvTransCachePlan out;
+                uint32_t nn = 0;
+                uint64_t fpa = 0;
+                uint64_t va = 0x3000000ull + (uint64_t)i * 0x4000 + 0x80;
+                uint64_t anchor = 0x3000000ull + (uint64_t)i * 0x4000;
+                CHECK(hv_trans_cache_spill_replay_content(&fs, va, 1, sc[i], 5, &out, &nn, &fpa, anchor) == 0 && nn == 5);
+                CHECK(fpa == 0x4000000ull + (uint64_t)i * 0x4000 + 0x80);
+            }
+            HvTransCachePlan out;
+            uint32_t nn = 0;
+            uint32_t absent[5] = { 0x91999999u, 0x14000002u, 0x35000015u, 0x91000007u, 0x14000001u };
+            CHECK(hv_trans_cache_spill_replay_content(&fs, 0x3000000ull + 0x80, 1, absent, 5, &out, &nn, NULL,
+                                                       0x3000000ull) == -1);
+            hv_trans_cache_free(&fs);
+            remove(fpspill);
+        }
         for (int i = 0; i < 3; i++) {
             /* the two in the table came back: worth keeping when they go */
             if (i == 2) for (size_t k = 0; k < s.count; k++) hv_trans_cache_set_used(&s, k, 1);
@@ -985,6 +1073,11 @@ int main(void) {
         HvTransCachePlan out;
         HvTransCacheEntry rec;
         CHECK(hv_trans_cache_spill_replay(&pr, a.va, a.pa, 1, 0, pcode, 5, &out, NULL, &rec, 0) == 0);
+        pr.warm = 1;
+        CHECK(hv_trans_cache_promote_locked(&pr, &rec, &out) != 0);
+        CHECK(pr.evicted == 1 && pr.promoted == 0);
+        CHECK(hv_trans_cache_find_key(&pr, b.va, b.pa, 1, 0, NULL) >= 0);
+        pr.warm = 0;
         CHECK(hv_trans_cache_promote_locked(&pr, &rec, &out) == 0);
         CHECK(pr.promoted == 1 && hv_trans_cache_used(&pr, pr.count - 1));
         CHECK(hv_trans_cache_find_key(&pr, a.va, a.pa, 1, 0, NULL) >= 0);   /* the arena answers from now on */
@@ -1075,6 +1168,7 @@ int main(void) {
             int bad = 0;
             for (size_t i = 0; i < back.count; i++) {
                 HvTransCachePlan got;
+                if (!back.entries[i].plan_len) continue;   /* a light turn-over's tombstone: no plan to read */
                 if (hv_trans_cache_plan(&back, i, &got) != 0) { bad++; continue; }
                 uint32_t want = 0;
                 int known = 0;
@@ -1091,7 +1185,7 @@ int main(void) {
         hv_trans_cache_free(&back);
     }
 
-    /* rec[37] carries "something replayed it" across a boot, so a warm boot's first eviction does not
+    /* the top bit of the record's plan_len carries "something replayed it" across a boot, so a warm boot's first eviction does not
        throw away what the last one proved worth keeping ... */
     {
         HvTransCache keep, warm;
@@ -1339,6 +1433,41 @@ int main(void) {
         CHECK(hv_trans_cache_add_plan(&bt, &be, &bp) == -1); /* no run of 376 anywhere, even after the drop */
         CHECK(bt.evicted == 128 / 32 + 1);                  /* the fragmentation branch's batch, not one */
         hv_trans_cache_free(&bt);
+    }
+
+    /* Free-list stress: random plan sizes through many turn-overs, splits and merges. Every plan
+       that went in still parses at its entry, the index still names every entry, and the arena's
+       bytes are all accounted for (live plans + free holes + unused tail). */
+    {
+        HvTransCache st;
+        CHECK(hv_trans_cache_init(&st, 256, 1 << 16) == 0);
+        uint32_t hot[64], cold[8] = { 0 };
+        for (size_t i = 0; i < 64; i++) hot[i] = 0xd503201f;
+        HvTransCachePlan sp = sample_plan();
+        sp.hot = hot, sp.cold = cold, sp.ncold = 4, sp.pool_at = 2;
+        uint64_t rng = 0x9e3779b97f4a7c15ull;
+        size_t added = 0, refused = 0;
+        for (int op = 0; op < 4000; op++) {
+            rng ^= rng << 13, rng ^= rng >> 7, rng ^= rng << 17;
+            uint32_t r = (uint32_t)(rng >> 32);
+            sp.nhot = 5 + r % 60;
+            sp.nsite = (r >> 8) % 3;
+            HvTransCacheEntry se = { .va = 0x40000 + (uint64_t)op * 4, .pa = 0x50000 + (uint64_t)op * 4,
+                                     .flags = 1, .ninsns = 5, .hash = 0x1000 + (uint64_t)op };
+            if (hv_trans_cache_add_plan(&st, &se, &sp) == 0) added++;
+            else refused++;
+            if (op % 7 == 0 && st.count) hv_trans_cache_set_used(&st, r % st.count, 1);
+            if (op % 113 == 0) {
+                CHECK(st.free_units == st.free_tracked);
+                CHECK(st.arena_live + st.free_units * 8 + (st.arena_capacity - st.arena_len) == st.arena_capacity);
+                for (size_t i = 0; i < st.count; i++) {
+                    CHECK(hv_trans_cache_plan(&st, i, &back) == 0);
+                    CHECK(hv_trans_cache_find_key(&st, st.entries[i].va, st.entries[i].pa, st.entries[i].flags, 0, NULL) == (int)i);
+                }
+            }
+        }
+        CHECK(added + refused == 4000 && added > 500 && st.evicted > 0);
+        hv_trans_cache_free(&st);
     }
 
     remove(tmp_path());

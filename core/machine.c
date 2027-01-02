@@ -6,6 +6,7 @@
 #include <os/os_sync_wait_on_address.h>
 #include <pthread/qos.h>
 #include <TargetConditionals.h>
+#include <arm_acle.h>
 #include <sched.h>
 #include <stdatomic.h>
 #include <stdio.h>
@@ -14,6 +15,7 @@
 
 #include "amx.h"
 #include "anchor.h"
+#include "jit_image.h"
 #include "mmu.h"
 #include "proc_scan.h"
 #include "sysreg.h"
@@ -28,13 +30,18 @@ extern void hv_ijc_thunk(void);
 extern void hv_ijc_exit_thunk(void);
 extern void hv_ijc_raw_thunk(void);
 extern void hv_xjump_thunk(void);
+extern void hv_ret_thunk(void);
+extern void hv_call_thunk(void);
+extern void hv_ijc0_thunk(void);
+extern void hv_exit_pc_thunk(void);
 
 static int init_rest(HvMachine *m);
+static void page_async_start(HvMachine *m);
 
 int hv_knob[HV_K_COUNT];
 /* HV_SYNC_BOOST: hv_cpu_sync's nudge, declared here for knobs_init (its helpers sit below). */
 static int sync_boost_on;
-static const char *const hv_knob_names[HV_K_COUNT] = {"HV_NO_RAS", "HV_SUPERBLOCKS", "HV_GROUPS", "HV_WFI_SPIN", "HV_FLUSH", "HV_K1", "HV_K2", "HV_K3", "HV_TLBT", "HV_JIT_CAP", "HV_SYNC_WAIT", "HV_SWITCH_FLUSH", "HV_RANGE_DROP", "HV_MOVIMM", "HV_PREDSTAT", "HV_WALK_LOG", "HV_HOIST_CHECK", "HV_IJC_PAGES", "HV_DNS_PROXY", "HV_JIT_SEGMENTS", "HV_TLB_FLUSH_ALL", "HV_SMC_FINE", "HV_REVIVE", "HV_EVICT_OWN", "HV_VTDEC", "HV_ANCHORS", "HV_PRECACHE", "HV_SMC_ISLAND", "HV_UNIT"};
+static const char *const hv_knob_names[HV_K_COUNT] = {"HV_NO_RAS", "HV_SUPERBLOCKS", "HV_GROUPS", "HV_WFI_SPIN", "HV_FLUSH", "HV_K1", "HV_K2", "HV_K3", "HV_TLBT", "HV_JIT_CAP", "HV_SYNC_WAIT", "HV_SWITCH_FLUSH", "HV_RANGE_DROP", "HV_MOVIMM", "HV_PREDSTAT", "HV_WALK_LOG", "HV_HOIST_CHECK", "HV_IJC_PAGES", "HV_DNS_PROXY", "HV_JIT_SEGMENTS", "HV_TLB_FLUSH_ALL", "HV_SMC_FINE", "HV_REVIVE", "HV_EVICT_OWN", "HV_VTDEC", "HV_ANCHORS", "HV_PRECACHE", "HV_SMC_ISLAND", "HV_UNIT", "HV_AOT", "HV_ASYNC", "HV_TLBI_DEFER", "HV_JIT_IMAGE", "HV_EVICT_INC", "HV_OUTLINE"};
 static void knobs_init(void) {
     for (int i = 0; i < HV_K_COUNT; i++)
         hv_knob[i] = getenv(hv_knob_names[i]) ? atoi(getenv(hv_knob_names[i])) : 0;
@@ -49,6 +56,40 @@ static void knobs_init(void) {
        emitted words are the same as a plain translation's. Off unless asked in the core build; the
        app's Engine settings turn it on by default. */
     if (!getenv("HV_UNIT")) hv_knob[HV_K_UNIT] = 0;
+    /* HV_AOT: a page's other block starts are placed from the translation cache when the page is
+       first translated, not only recorded as plans (hv_translate_precache_page). Runtime policy:
+       the emitted words are the same. Off unless asked in the core build; the app's Engine settings
+       turn it on. It needs a recording translation cache: the pass runs from the cache's plans. */
+    if (!getenv("HV_AOT")) hv_knob[HV_K_AOT] = 0;
+    /* HV_ASYNC: the page pass runs on a worker thread instead of the translating CPU's own thread
+       (hv_page_async_enqueue, core/machine.c; hv_translate_page_async, core/translate.c). A runtime
+       choice only (the emitted words are the same); off unless asked in the core build, on in the
+       app's Engine settings. */
+    if (!getenv("HV_ASYNC")) hv_knob[HV_K_ASYNC] = 0;
+    /* HV_TLBI_DEFER: a broadcast TLBI's acknowledgement wait moves from the TLBI instruction to the
+       next guest DSB (hv_tlbi_defer_sync; the translated DSB reads HvCpu.tlbi_pend inline and takes
+       HV_OP_BARRIER only when something is pending). On unless asked off. */
+    if (!getenv("HV_TLBI_DEFER")) hv_knob[HV_K_TLBIDEFER] = 1;
+    /* HV_JIT_IMAGE: the placed-code image (core/jit_image.c) -- the previous boot's placed words go
+        back at the offsets they were written at, under the translation cache's plans. A runtime
+        choice (nothing in the emitter changes); off unless asked in the core build, on in the app's
+        Engine settings, like HV_AOT. Capture needs a recording translation cache, whose plans carry
+        the pool's kinds and the sites the restore rebuilds from. */
+    if (!getenv("HV_JIT_IMAGE")) hv_knob[HV_K_IMAGE] = 0;
+    /* HV_EVICT_INC: the eviction's scan reads the segment's own list of the exits other segments
+        chained into it (HvMachine.slot_inc, appended at hv_slot_target_insert) instead of walking
+        every slot's tag byte. A runtime choice: the appends never stop, so the scan's mode can
+        turn mid-boot, and the flat scan stays for a segment whose list could not grow. Off unless
+        asked in the core build (the tests drive both), on in the app's Engine settings. */
+    if (!getenv("HV_EVICT_INC")) hv_knob[HV_K_EVICTINC] = 0;
+    /* HV_OUTLINE (15 unless asked; a mask: 1 returns, 2 calls, 4 indirect branches, 8 dispatcher
+       exits; 0 turns them all off): the emitter's hot sequences that every block of a kind
+       carries -- a return's lookup, a call's return-table store, an indirect branch's lookup and
+       the dispatcher exit's PC -- branch to shared thunks in host/enter.S through the block's
+       chunk loader instead of carrying their own copy of the words. The emitted words change
+       (smaller blocks), so it is in knob_affects_cache; the tests and the bench run with parts
+       off to price the hop of each against the density win. */
+    if (!getenv("HV_OUTLINE")) hv_knob[HV_K_OUTLINE] = 15;
     if (getenv("HV_NO_RAS") && !*getenv("HV_NO_RAS")) hv_knob[HV_K_NO_RAS] = 1;
     /* HV_SWITCH_FLUSH=2 (the checked skip): a local TLBI VMALLE1 within 20 us of a TTBR0 change is left out, one
        skip in 128 verified first with hv_tlb_check_all and the flush done if anything it kept no longer matches.
@@ -59,8 +100,10 @@ static void knobs_init(void) {
        second, so doing it each time is what the boot cannot survive. What is wrong with a whole-TLB flush at that
        rate is the next thing to find (HV_TLB_FLUSH_ALL=1 clears all four tables instead of the entries logged as
        filled since the last flush, and is the first test: an entry installed without being logged would then be
-       the one that never goes). 1: skip unchecked; 3: also the 20-200 us ones at a switch PC. */
-    hv_knob[HV_K_SWITCHFLUSH] = getenv("HV_SWITCH_FLUSH") ? atoi(getenv("HV_SWITCH_FLUSH")) : 2;
+       the one that never goes). 1: skip unchecked. 3 (the default since the switch_flush_pc table grew
+       to 16 kernel-half PCs and its window to 500 us): also leaves out the ones 20-500 us after the
+       switch when they are at a switch PC, which is most of what a loaded boot issues. */
+    hv_knob[HV_K_SWITCHFLUSH] = getenv("HV_SWITCH_FLUSH") ? atoi(getenv("HV_SWITCH_FLUSH")) : 3;
     if (!getenv("HV_IJC_PAGES")) hv_knob[HV_K_IJCPAGES] = 1;
     if (!getenv("HV_DNS_PROXY")) hv_knob[HV_K_DNSPROXY] = 1;
     if (!getenv("HV_RANGE_DROP")) hv_knob[HV_K_RANGEDROP] = 256;
@@ -97,6 +140,7 @@ static int knob_affects_cache(int k) {
     case HV_K_PREDSTAT:
     case HV_K_HOIST:
     case HV_K_SMCISLAND:
+    case HV_K_OUTLINE:
         return 1;
     default:
         return 0;
@@ -263,8 +307,12 @@ void hv_qos_follow(HvCpu *cpu, uint64_t now) {
     int want = __atomic_load_n(&q->apply, __ATOMIC_RELAXED);
     HvPerCpu *p = cpu->pc_state;
     if (want != p->qos_have) {
+        /* Each CPU's fast class is its own: vCPUs beyond the host's performance cores run at
+           user initiated instead of user interactive (host/vm.c, hv_vm_cpu_qos), and coming
+           back from the efficiency-core policy must not put them on the wrong class. */
+        qos_class_t base = (qos_class_t)(p->qos_base ? p->qos_base : hv_qos_base);
         pthread_set_qos_class_self_np(want == HV_QOS_SLOW ? (qos_class_t)q->slow : want == HV_QOS_POINTER ? (qos_class_t)q->pointer_class
-                                                                                                        : (qos_class_t)hv_qos_base, 0);
+                                                                                                        : base, 0);
         p->qos_have = want;
         hv_cpu_stats(cpu)->qos_moves++;
     }
@@ -558,6 +606,32 @@ static uint64_t trans_cache_fingerprint(HvMachine *m) {
     return fp;
 }
 
+uint64_t hv_machine_cache_fingerprint(HvMachine *m) { return trans_cache_fingerprint(m); }
+
+/* Append a slot to the incoming list of the segment its exit chains into (hv_slot_target_insert,
+   core/machine.h). Never aborts: a grow that fails marks the segment, whose next eviction takes
+   the flat scan and recovers the slot from its tag. Appends happen whatever HV_EVICT_INC says, so
+   the scan's mode can turn mid-boot. Called under the translation lock (the tag's writers hold
+   it); the list is read at the segment's eviction, with every CPU parked. */
+void hv_slot_inc_push(HvMachine *m, uint32_t seg, uint32_t idx) {
+    if (seg >= HV_JIT_SEG_SLOTS) return;
+    HvSlotInc *li = &m->slot_inc[seg];
+    if (li->len == li->cap) {
+        size_t want = li->cap ? (size_t)li->cap * 2 : 64;
+        uint32_t *grown = realloc(li->v, want * sizeof *grown);
+        if (!grown) {
+            m->slot_inc_failed[seg] = 1;
+            return;
+        }
+        li->v = grown;
+        li->cap = (uint32_t)want;
+    }
+    li->v[li->len++] = idx;
+    /* A segment whose list once failed to grow keeps the flag until its flat-scan eviction: an
+       append lost then is gone from the list for good, and only the flat walk (which reads the
+       tags) is allowed to answer for that segment. */
+}
+
 static int init_rest(HvMachine *m) {
     hv_amx_init(); /* HV_AMX: whether this host runs Apple's matrix instructions, once */
     qos_init(m);
@@ -579,6 +653,7 @@ static int init_rest(HvMachine *m) {
         pthread_mutex_init(&m->percpu[i].req_mu, NULL);
     }
     m->locks_initialized = 1;
+    if (hv_knob[HV_K_ASYNC]) page_async_start(m);
     /* HV_JIT_CAP (testing): MB of the region to use from the start, not only after the first full flush, so a
        device reaches its full flushes in minutes (henge-env.txt on iOS). */
     if (getenv("HV_JIT_CAP")) hv_knob[HV_K_JITCAP] = atoi(getenv("HV_JIT_CAP"));
@@ -653,6 +728,8 @@ static int init_rest(HvMachine *m) {
     m->nblock_chunks = m->max_blocks / m->block_chunk;
     m->blocks = calloc(m->max_blocks, sizeof(HvBlock));
     if (!m->blocks) return -1;
+    m->block_cold = calloc(m->max_blocks, sizeof *m->block_cold);
+    if (!m->block_cold) return -1;
     m->chunk_len = calloc(m->nblock_chunks ? m->nblock_chunks : 1, sizeof *m->chunk_len);
     m->chunk_seg = calloc(m->nblock_chunks ? m->nblock_chunks : 1, sizeof *m->chunk_seg);
     m->chunk_next = calloc(m->nblock_chunks ? m->nblock_chunks : 1, sizeof *m->chunk_next);
@@ -1000,46 +1077,65 @@ void hv_cpu_process_requests(HvCpu *cpu) {
 void hv_cpu_sync(HvCpu *self, HvCpu *target, uint64_t seq) {
     HvPerCpu *t = target->pc_state, *s = self ? self->pc_state : NULL;
     HvMachine *mm = target->m;
-    uint64_t t0 = mm->stats_interval ? mach_absolute_time() : 0;
+    uint64_t t0 = mach_absolute_time();
     if (s) {
         __atomic_store_n(&s->tlb_live, 0, __ATOMIC_SEQ_CST); /* others need not wait for this one meanwhile */
         ack_wake(s);
     }
-    int sleep = hv_knob[HV_K_SYNCWAIT], probed = !t0, probed_long = !t0;
+    /* The probes and the nudge run whether stats are on or not: off_core is what lets the wait
+       back off for a target the host has descheduled (4 vCPUs on 3 P-cores + 1 E-core: the
+       waited-on thread is off a core 180-350 times a second in the 2026-12-31 log). */
+    int sleep = hv_knob[HV_K_SYNCWAIT], probed = 0, probed_long = 0, off_core = 0;
     int boosting = 0;
-    uint64_t boost_at = mach_absolute_time() + 24000; /* 1 ms: past this, a nudge may go out */
+    uint64_t boost_at = t0 + 4800; /* 200 us: past this, a nudge may go out */
     if (s) __atomic_store_n(&s->phase, HV_PHASE_SYNC, __ATOMIC_RELAXED);
     for (uint32_t spins = 0;; spins++) {
         uint64_t ack = __atomic_load_n(&t->ack_seq, __ATOMIC_ACQUIRE);
         if (ack >= seq) break;
-        if (!probed && !(spins & 63) && mach_absolute_time() - t0 >= 2400) { /* 100 us: what is it doing? */
-            probed = 1;
-            thread_basic_info_data_t ti;
-            mach_msg_type_number_t cnt = THREAD_BASIC_INFO_COUNT;
-            int on = !t->thread || (thread_info(t->thread, THREAD_BASIC_INFO, (thread_info_t)&ti, &cnt) == KERN_SUCCESS && ti.run_state == TH_STATE_RUNNING);
-            mm->stats.sync_probe[on ? 1 : 0]++;
-            if (__atomic_load_n(&t->walk_seq, __ATOMIC_RELAXED) & 1) mm->stats.sync_probe[2]++;
-            if (__atomic_load_n(&t->ijc_seq, __ATOMIC_RELAXED) & 1) mm->stats.sync_probe[3]++;
-        }
-        if (probed && !probed_long && !(spins & 63) && mach_absolute_time() - t0 >= 24000) { /* 1 ms */
-            probed_long = 1;
-            thread_basic_info_data_t ti;
-            mach_msg_type_number_t cnt = THREAD_BASIC_INFO_COUNT;
-            int on = !t->thread || (thread_info(t->thread, THREAD_BASIC_INFO, (thread_info_t)&ti, &cnt) == KERN_SUCCESS && ti.run_state == TH_STATE_RUNNING);
-            mm->stats.sync_phase[on ? __atomic_load_n(&t->phase, __ATOMIC_RELAXED) % 5 : 5]++;
-        }
-        if (sync_boost_on && t->thread && !(spins & 63) && mach_absolute_time() >= boost_at) {
-            boost_at = mach_absolute_time() + 120000; /* every 5 ms, while it is still off a core */
-            if (!boosting) boosting = sync_boost_join(target);
-            else sync_boost_apply(target, 0); /* re-apply; the importance was read at the join */
+        /* A spinning turn is short, so every 64 of them is often enough; once the loop sleeps
+           (HV_SYNC_WAIT, 100 us a turn past 64 spins), 64 spins are up to 6.4 ms, so check the
+           clock every turn: a wait of 1-5 ms otherwise gets no probe and no nudge. */
+        int sample = !(spins & 63) || (sleep && spins >= 64);
+        if (sample) {
+            uint64_t now = mach_absolute_time();
+            if (!probed && now - t0 >= 2400) { /* 100 us: what is it doing? */
+                probed = 1;
+                thread_basic_info_data_t ti;
+                mach_msg_type_number_t cnt = THREAD_BASIC_INFO_COUNT;
+                int on = !t->thread || (thread_info(t->thread, THREAD_BASIC_INFO, (thread_info_t)&ti, &cnt) == KERN_SUCCESS && ti.run_state == TH_STATE_RUNNING);
+                off_core = !on;
+                if (mm->stats_interval) {
+                    mm->stats.sync_probe[on ? 1 : 0]++;
+                    if (__atomic_load_n(&t->walk_seq, __ATOMIC_RELAXED) & 1) mm->stats.sync_probe[2]++;
+                    if (__atomic_load_n(&t->ijc_seq, __ATOMIC_RELAXED) & 1) mm->stats.sync_probe[3]++;
+                }
+            }
+            if (!probed_long && now - t0 >= 24000) { /* 1 ms */
+                probed_long = 1;
+                thread_basic_info_data_t ti;
+                mach_msg_type_number_t cnt = THREAD_BASIC_INFO_COUNT;
+                int on = !t->thread || (thread_info(t->thread, THREAD_BASIC_INFO, (thread_info_t)&ti, &cnt) == KERN_SUCCESS && ti.run_state == TH_STATE_RUNNING);
+                off_core = !on;
+                if (mm->stats_interval) mm->stats.sync_phase[on ? __atomic_load_n(&t->phase, __ATOMIC_RELAXED) % 5 : 5]++;
+            }
+            if (sync_boost_on && t->thread && now >= boost_at) {
+                boost_at = now + 120000; /* every 5 ms, while it is still off a core */
+                if (!boosting) boosting = sync_boost_join(target);
+                else sync_boost_apply(target, 0); /* re-apply; the importance was read at the join */
+            }
         }
         if (!__atomic_load_n(&t->tlb_live, __ATOMIC_SEQ_CST)) break; /* parked: it does the work before it runs again */
         if (self) hv_cpu_process_requests(self);
-        if (sleep && spins >= 64) {
+        /* A target whose thread is off a core is not running: every 100 us wake here is another
+           chance this waiter takes the one core the target is queued for, and 64 spins before it
+           sleeps only burn that core. Once the probe has seen it off a core, sleep a millisecond
+           a turn instead (hv_cpu_ack_wake wakes this ulock the moment the ack lands, so the longer
+           timeout costs nothing), and do not spin before sleeping. */
+        if (sleep && spins >= (off_core ? 8u : 64u)) {
             __atomic_add_fetch(&t->ack_waiters, 1, __ATOMIC_SEQ_CST);
-            /* Asleep until ack_seq's low word moves or 100 us pass (a missed wake costs no more than that). */
+            /* Asleep until ack_seq's low word moves or the timeout passes (a missed wake costs no more than that). */
             if (__atomic_load_n(&t->ack_seq, __ATOMIC_SEQ_CST) == ack && __atomic_load_n(&t->tlb_live, __ATOMIC_SEQ_CST))
-                __ulock_wait(HV_UL_COMPARE_AND_WAIT | HV_ULF_NO_ERRNO, &t->ack_seq, (uint32_t)ack, 100);
+                __ulock_wait(HV_UL_COMPARE_AND_WAIT | HV_ULF_NO_ERRNO, &t->ack_seq, (uint32_t)ack, off_core ? 1000 : 100);
             __atomic_sub_fetch(&t->ack_waiters, 1, __ATOMIC_SEQ_CST);
         } else if (spins > 200) {
             sched_yield();
@@ -1059,6 +1155,118 @@ void hv_cpu_sync(HvCpu *self, HvCpu *target, uint64_t seq) {
         mm->stats.sync_len[b]++;
         mm->stats.sync_len_ticks[b] += dt;
     }
+}
+
+/* ---- Deferred TLBI acknowledgement (HV_TLBI_DEFER) ---------------------------------------------
+
+   A broadcast TLBI whose remote drop cannot be made from the issuing CPU posts the work to the other
+   CPUs and, by the architecture, only has to be visible after the DSB that follows it: TLBI itself
+   only starts the invalidation. Waiting for the acknowledgements at the TLBI instruction made every
+   posted TLBI a cross-CPU round trip on the guest's critical path; with this deferred, the post
+   stands (the other CPUs are kicked as before) and its (target, sequence) waits here until the
+   guest's next DSB. Translated DSB code reads HvCpu.tlbi_pend inline and takes HV_OP_BARRIER, which
+   calls hv_tlbi_sync_pending, only when something is waiting. A run of TLBIs between two DSBs thus
+   syncs once, and the wait overlaps the instructions between. hv_tlbi_sync_pending is idempotent
+   and is also called before a WFI sleep and when the list fills, so a guest that never follows a
+   TLBI with a DSB (which is not a correct Arm sequence, but costs nothing to tolerate) still waits
+   at the next one. */
+void hv_tlbi_sync_pending(HvCpu *cpu) {
+    if (!cpu || !cpu->npend_sync) return;
+    while (cpu->npend_sync) {
+        uint32_t n = cpu->npend_sync;
+        cpu->npend_sync = 0;
+        cpu->tlbi_pend = 0;
+        for (uint32_t i = 0; i < n; i++) hv_cpu_sync(cpu, cpu->pend_sync[i].target, cpu->pend_sync[i].seq);
+    }
+}
+
+void hv_tlbi_defer_sync(HvCpu *self, HvCpu *target, uint64_t seq) {
+    if (!self || !self->m) { hv_cpu_sync(self, target, seq); return; }
+    if (!hv_knob[HV_K_TLBIDEFER]) { hv_cpu_sync(self, target, seq); return; }
+    if (self->npend_sync >= HV_PEND_SYNC) hv_tlbi_sync_pending(self); /* drain the oldest batch first */
+    self->pend_sync[self->npend_sync].target = target;
+    self->pend_sync[self->npend_sync].seq = seq;
+    self->npend_sync++;
+    self->tlbi_pend = self->npend_sync;
+    if (self->m->stats_interval) hv_cpu_stats(self)->tlbi_deferred++;
+}
+
+/* ---- Async page pre-placement (HV_ASYNC) -------------------------------------------------------
+
+   The worker is one thread per machine at utility class (an efficiency core where the device has
+   them, and never ahead of the guest's own CPU threads). It takes jobs from the bounded FIFO
+   callers fill in hv_page_async_enqueue; hv_translate_page_async does the work. Drain: tests, and
+   callers that want to know a machine's pages are handled before reading the stats. */
+
+static void *page_async_loop(void *arg) {
+    HvMachine *m = arg;
+    pthread_set_qos_class_self_np(QOS_CLASS_UTILITY, 0);
+    for (;;) {
+        HvPageJob job;
+        pthread_mutex_lock(&m->async_mu);
+        while (!m->async_n && !m->async_stop) pthread_cond_wait(&m->async_cv, &m->async_mu);
+        if (m->async_stop) { pthread_mutex_unlock(&m->async_mu); break; }
+        job = m->async_q[m->async_head];
+        m->async_head = (m->async_head + 1) % HV_ASYNC_Q;
+        m->async_n--;
+        m->async_busy = 1;
+        pthread_mutex_unlock(&m->async_mu);
+        hv_translate_page_async(m, &job);
+        pthread_mutex_lock(&m->async_mu);
+        m->async_busy = 0;
+        if (!m->async_n) pthread_cond_broadcast(&m->async_cv); /* a drain may be waiting for this one */
+        pthread_mutex_unlock(&m->async_mu);
+    }
+    return NULL;
+}
+
+static void page_async_start(HvMachine *m) {
+    if (m->async_started || !hv_knob[HV_K_ASYNC]) return;
+    pthread_mutex_init(&m->async_mu, NULL);
+    pthread_cond_init(&m->async_cv, NULL);
+    m->async_stop = 0;
+    m->async_head = m->async_tail = m->async_n = m->async_busy = 0;
+    if (pthread_create(&m->async_thread, NULL, page_async_loop, m) == 0) m->async_started = 1;
+    else {
+        pthread_mutex_destroy(&m->async_mu);
+        pthread_cond_destroy(&m->async_cv);
+    }
+}
+
+static void page_async_stop(HvMachine *m) {
+    if (!m->async_started) return;
+    pthread_mutex_lock(&m->async_mu);
+    m->async_stop = 1;
+    pthread_cond_broadcast(&m->async_cv);
+    pthread_mutex_unlock(&m->async_mu);
+    pthread_join(m->async_thread, NULL);
+    pthread_mutex_destroy(&m->async_mu);
+    pthread_cond_destroy(&m->async_cv);
+    m->async_started = 0;
+}
+
+int hv_page_async_enqueue(HvMachine *m, const HvPageJob *job) {
+    if (!m || !m->async_started || !hv_knob[HV_K_ASYNC]) return 1; /* no worker (or switched off): the caller runs the pass inline */
+    pthread_mutex_lock(&m->async_mu);
+    if (m->async_n >= HV_ASYNC_Q) {
+        pthread_mutex_unlock(&m->async_mu);
+        if (m->stats_interval) m->stats.aot_dropped++;
+        return -1; /* worker behind: drop (the block is still translated on demand as before) */
+    }
+    m->async_q[m->async_tail] = *job;
+    m->async_tail = (m->async_tail + 1) % HV_ASYNC_Q;
+    m->async_n++;
+    if (m->stats_interval) m->stats.aot_queued++;
+    pthread_cond_signal(&m->async_cv);
+    pthread_mutex_unlock(&m->async_mu);
+    return 0;
+}
+
+void hv_page_async_drain(HvMachine *m) {
+    if (!m || !m->async_started) return;
+    pthread_mutex_lock(&m->async_mu);
+    while (m->async_n || m->async_busy) pthread_cond_wait(&m->async_cv, &m->async_mu);
+    pthread_mutex_unlock(&m->async_mu);
 }
 
 void hv_big_lock(HvMachine *m) {
@@ -1098,6 +1306,8 @@ void hv_cpu_kick(HvCpu *cpu) {
    process id exists yet) with generation 0; the kernel half gets the ordinary counter salt. */
 void hv_ret_clear(HvCpu *cpu) {
     memset(cpu->ret_tab, 0, sizeof cpu->ret_tab);
+    memset(cpu->ret_gen, 0, sizeof cpu->ret_gen);
+    cpu->ret_gen_all = 0;
     uint64_t pid = cpu->ijc_salt[0] & 0xffff000000000000ull;
     cpu->ret_salt[0] = pid ? pid : 1ull << 48;
     cpu->ret_salt[1] = 1ull << 48;
@@ -1222,25 +1432,66 @@ uint64_t hv_stats_blocks(const HvMachine *m) {
    back into the arena), and how many plans making room dropped (evicted). A spill_written far
    past spill_hits is the gate writing plans nothing asks for; spill_cold at its budget with a boot
    that went on is the budget having been spent, and everything past it dropped unrecorded. */
-int hv_machine_trans_cache_save(HvMachine *m, const char *path) {
+int hv_machine_trans_cache_save(HvMachine *m, const char *path, int save_image) {
     if (!m || !path || !*path || !m->trans_cache.recording) return -1;
-    if (hv_trans_cache_dump(&m->trans_cache, path) != 0) {
+    HvTransCache *tc = &m->trans_cache;
+    /* A save with nothing changed since the last dump (an idle Mac's timer, a stop just after one)
+       has the same file on disk already: skip the 1.5 GB rewrite and go straight to the image. */
+    int unchanged = tc->dumped_epoch && tc->dumped_epoch == tc->change_epoch;
+    if (!unchanged && hv_trans_cache_dump(tc, path) != 0) {
         fprintf(stderr, "hengevm: trans cache: could not write %s\n", path);
         return -1;
     }
-    HvTransCache *tc = &m->trans_cache;
-    fprintf(stderr, "hengevm: trans cache: wrote %zu plans (%.1f MB) to %s; since this boot: spill wrote %llu "
-                    "(cold %.1f MB of %.1f MB budget), replayed %llu, promoted %llu, evicted %zu; gate spilled %llu, "
-                    "dropped %llu; turn-overs %llu (%.1f ms)\n",
-            tc->count, (double)tc->arena_live / (1024.0 * 1024.0), path, (unsigned long long)tc->spill_written,
-            (double)tc->spill_cold / (1024.0 * 1024.0), (double)hv_trans_cache_spill_cold_budget(tc) / (1024.0 * 1024.0),
-            (unsigned long long)tc->spill_hits, (unsigned long long)tc->promoted, tc->evicted,
-            (unsigned long long)tc->gate_spilled, (unsigned long long)tc->gate_dropped,
-            (unsigned long long)tc->turn_overs, (double)tc->turn_over_ns / 1e6);
+    if (unchanged)
+        fprintf(stderr, "hengevm: trans cache: %zu plans unchanged since the last save; %s not rewritten\n", tc->count, path);
+    else
+        fprintf(stderr, "hengevm: trans cache: wrote %zu plans (%.1f MB) to %s; since this boot: spill wrote %llu "
+                        "(cold %.1f MB of %.1f MB budget), replayed %llu, promoted %llu, evicted %zu; gate spilled %llu, "
+                        "dropped %llu; turn-overs %llu (%.1f ms)\n",
+                tc->count, (double)tc->arena_live / (1024.0 * 1024.0), path, (unsigned long long)tc->spill_written,
+                (double)tc->spill_cold / (1024.0 * 1024.0), (double)hv_trans_cache_spill_cold_budget(tc) / (1024.0 * 1024.0),
+                (unsigned long long)tc->spill_hits, (unsigned long long)tc->promoted, tc->evicted,
+                (unsigned long long)tc->gate_spilled, (unsigned long long)tc->gate_dropped,
+                (unsigned long long)tc->turn_overs, (double)tc->turn_over_ns / 1e6);
+    /* The placed-code image beside it (HV_JIT_IMAGE, core/jit_image.c): what this boot placed, at
+       the offsets it placed it, for the next boot to put back at the stop the anchor asks for.
+       Saved by the save caller after the cache dump, and before any teardown in hv_machine_free.
+       It carries the fingerprint the dump just wrote (c->dump_fingerprint), not a fresh one: a
+       knob change landing between the dump and a fresh computation would leave the two files of
+       one save under different fingerprints, and the next boot would take the cache and refuse
+       the image -- the 2026-12-31 log refused the image at every boot this way while the cache
+       beside it loaded warm.
+
+       `save_image` is 0 for a save called while the guest runs (the app going to the background,
+       the cache saver's timer): the image walk reads every live block's plan and words under the
+       translation lock, which on a 4M-block cache is seconds of the guest frozen -- the
+       2026-12-31 log's background save held the machine for 14.4 s, long enough for the session
+       watchdog to call it "the guest isn't starting". A save while the machine stops (host/vm.c's
+       destroy, hv_machine_free) still writes it. */
+    if (save_image && hv_knob[HV_K_IMAGE]) {
+        size_t plen = strlen(path);
+        char *ipath = malloc(plen + 5);
+        if (ipath) {
+            memcpy(ipath, path, plen);
+            memcpy(ipath + plen, ".jit", 5);
+            if (hv_jit_image_save(m, ipath, tc->dump_fingerprint) != 0)
+                fprintf(stderr, "hengevm: jit image: not written (%s)\n", ipath);
+            free(ipath);
+        }
+    }
     return 0;
 }
 
 void hv_machine_free(HvMachine *m) {
+    page_async_stop(m); /* before anything the worker touches is freed: the JIT region, RAM, the cache */
+    /* The persistent translation cache and the placed-code image (HV_JIT_IMAGE) are read out of the
+       JIT region, the block table, the translation cache and the guest RAM the image hashes; write
+       them before any of those is torn down. Saving after hv_jit_region_close left hv_jit_image_save
+       with a zeroed region (no base, no capacity) and every shutdown logged "jit image: not written",
+       so no boot ever had an image to restore. host/vm.c saves them before the board unmaps the guest
+       RAM (the image would fault on an unmapped page); the cache's own free stays at the end, after
+       the write. */
+    if (!m->trans_cache_saved) hv_machine_trans_cache_save(m, m->trans_cache_path, 1);
     hv_jit_region_close(&m->jit);
     for (int i = 0; i < m->nram; i++) {
         free(m->ram[i].code_pages);
@@ -1253,6 +1504,9 @@ void hv_machine_free(HvMachine *m) {
         free(m->ram[i].xhead);
     }
     free(m->blocks);
+    free(m->block_cold);
+    for (int i = 0; i < HV_JIT_SEG_SLOTS; i++) free(m->slot_inc[i].v);
+    free(m->evict_inc_held);
     free(m->chunk_len);
     free(m->chunk_seg);
     free(m->chunk_next);
@@ -1299,11 +1553,8 @@ void hv_machine_free(HvMachine *m) {
         pthread_mutex_destroy(&m->stw_mu);
         pthread_cond_destroy(&m->stw_cv);
     }
-    /* Persistent translation cache: what this boot kept goes before tearing down, to the path
-       this boot was given (kept from init: the environment may have moved under it). A cache that
-       was not recording (no dump path when it started) writes nothing: an empty file would only
-       make the next boot read one. */
-    hv_machine_trans_cache_save(m, m->trans_cache_path);
+    /* Persistent translation cache: already written above, while the JIT region and the block
+       table the placed-code image reads were still there. */
     free(m->trans_cache_path);
     m->trans_cache_path = NULL;
     hv_trans_cache_free(&m->trans_cache);
@@ -1331,6 +1582,7 @@ int hv_machine_add_ram(HvMachine *m, uint64_t pa, uint64_t size, void *host, int
             c->main_host = (uint64_t)(uintptr_t)r->host;
             c->main_pa = r->pa;
             c->main_size = r->size;
+            c->main_codepages = (uint64_t)(uintptr_t)r->code_pages;
         }
     }
     r->page_gen = calloc(pages, sizeof *r->page_gen);
@@ -1350,7 +1602,7 @@ int hv_machine_add_mmio(HvMachine *m, uint64_t pa, uint64_t size, void *opaque,
                         uint64_t (*read)(void *, uint64_t, unsigned),
                         void (*write)(void *, uint64_t, uint64_t, unsigned), const char *name) {
     if (m->nmmio == HV_MAX_MMIO) return -1;
-    m->mmio[m->nmmio++] = (HvMmio){pa, size, opaque, read, write, name, 0};
+    m->mmio[m->nmmio++] = (HvMmio){pa, size, opaque, read, write, name, 0, NULL};
     return 0;
 }
 
@@ -1662,20 +1914,43 @@ void hv_dma_written(HvMachine *m, uint64_t pa, uint64_t len) {
         if (__atomic_load_n(&r->code_pages[pg], __ATOMIC_ACQUIRE)) hv_invalidate_code(m, r->pa + (pg << HV_TLB_PAGE_BITS));
 }
 
-static uint64_t page_hash(const uint8_t *page) {
+/* Whether a code page is still the bytes its translations were noted from (HV_CODE_CHECK).
+   The value is runtime-only -- the code_hash array is never written to a file, and both the note
+   and the check call this -- so the shape is free to change. It was one serial multiply chain:
+   2048 dependent rounds a 16 KB page, latency-bound at ~2.5 us, paid at every page note (the
+   first translation of the page) and by every hv_code_check_all over every code page. The host's
+   CRC32 unit takes the same bytes at 8 an instruction, and four interleaved chains hide its
+   latency: ~0.50 us a page on the build Mac (build/bench_code_hash), 5.1x, and still compute
+   rather than memory bound (~33 GB/s). The four-chain FNV form the change considered first
+   measured ~0.65 us (3.9x). crc32cx needs Armv8.1; the CFLAGS floor this project builds for is
+   A14/M1, which has it. A word's change is caught by the one chain it feeds; the fold's collisions
+   are the detector's false negatives, which the 64-bit chain had too. */
+uint64_t hv_code_hash_page(const uint8_t *page) {
     const uint64_t *w = (const uint64_t *)page;
-    uint64_t h = 0x9e3779b97f4a7c15ull;
-    for (size_t i = 0; i < (1u << HV_TLB_PAGE_BITS) / 8; i++) h = (h ^ w[i]) * 0x100000001b3ull + (h >> 29);
+    uint32_t a = 0, b = 0, c = 0, d = 0;
+    size_t n = (1u << HV_TLB_PAGE_BITS) / 8, i = 0;
+    for (; i + 4 <= n; i += 4) {
+        a = __crc32cd(a, w[i + 0]);
+        b = __crc32cd(b, w[i + 1]);
+        c = __crc32cd(c, w[i + 2]);
+        d = __crc32cd(d, w[i + 3]);
+    }
+    for (; i < n; i++) a = __crc32cd(a, w[i]);
+    uint64_t h = ((uint64_t)a << 32) ^ b ^ ((uint64_t)c << 16) ^ ((uint64_t)d << 48);
     return h | 1; /* 0: not noted */
 }
 
 void hv_code_check_note(HvRam *ram, uint64_t pg) {
-    if (ram->code_hash && pg < ram->npages) __atomic_store_n(&ram->code_hash[pg], page_hash(ram->host + (pg << HV_TLB_PAGE_BITS)), __ATOMIC_RELAXED);
+    if (ram->code_hash && pg < ram->npages)
+        __atomic_store_n(&ram->code_hash[pg], hv_code_hash_page(ram->host + (pg << HV_TLB_PAGE_BITS)), __ATOMIC_RELAXED);
 }
 
-void hv_code_check_all(HvMachine *m) {
+/* Re-hash every code page and say which of them changed since they were noted (HV_CODE_CHECK:
+   a page whose translations were kept but whose bytes moved under them). Returns the number of
+   pages whose hash moved -- the tests assert on it. */
+uint64_t hv_code_check_all(HvMachine *m) {
     static int told;
-    uint64_t checked = 0;
+    uint64_t checked = 0, changed = 0;
     for (int i = 0; i < m->nram; i++) {
         HvRam *r = &m->ram[i];
         if (!r->code_hash) continue;
@@ -1683,9 +1958,10 @@ void hv_code_check_all(HvMachine *m) {
             if (!r->code_pages[pg] || !r->code_hash[pg]) continue;
             checked++;
             const uint8_t *page = r->host + (pg << HV_TLB_PAGE_BITS);
-            uint64_t h = page_hash(page);
+            uint64_t h = hv_code_hash_page(page);
             if (h == r->code_hash[pg]) continue;
             r->code_hash[pg] = h;
+            changed++;
             if (told++ >= 100) continue;
             const uint32_t *w = (const uint32_t *)page;
             uint32_t ff = 0;
@@ -1703,6 +1979,7 @@ void hv_code_check_all(HvMachine *m) {
         fprintf(stderr, "hengevm: code check: %llu code pages checked at flush %llu\n", (unsigned long long)checked,
                 (unsigned long long)m->stats.block_flushes);
     }
+    return changed;
 }
 
 HvMmio *hv_mmio_lookup(HvMachine *m, uint64_t pa) {
@@ -1858,8 +2135,9 @@ void hv_cpu_reset_index(HvCpu *cpu, HvMachine *m, uint32_t index) {
         cpu->main_host = (uint64_t)(uintptr_t)m->main_ram->host;
         cpu->main_pa = m->main_ram->pa;
         cpu->main_size = m->main_ram->size;
+        cpu->main_codepages = (uint64_t)(uintptr_t)m->main_ram->code_pages;
     } else {
-        cpu->main_host = cpu->main_pa = cpu->main_size = 0;
+        cpu->main_host = cpu->main_pa = cpu->main_size = cpu->main_codepages = 0;
     }
     for (int t = 0; t < HV_IJC_TABLES; t++) cpu->ijc_tab[t] = (uint64_t)(uintptr_t)(p->ijc + (size_t)t * (HV_IJC_TABLE_BYTES / 8));
     hv_ret_clear(cpu);
@@ -1876,6 +2154,10 @@ void hv_cpu_reset_index(HvCpu *cpu, HvMachine *m, uint32_t index) {
     cpu->ijc_exit_thunk = (uint64_t)hv_ijc_exit_thunk;
     cpu->ijc_raw_thunk = (uint64_t)hv_ijc_raw_thunk;
     cpu->xjump_thunk = (uint64_t)hv_xjump_thunk;
+    cpu->ret_thunk = (uint64_t)hv_ret_thunk;
+    cpu->call_thunk = (uint64_t)hv_call_thunk;
+    cpu->ijc0_thunk = (uint64_t)hv_ijc0_thunk;
+    cpu->exit_pc_thunk = (uint64_t)hv_exit_pc_thunk;
     cpu->el = 1;
     cpu->spsel = 1;
     cpu->daif = HV_PSTATE_DAIF;

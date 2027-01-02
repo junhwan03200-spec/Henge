@@ -55,6 +55,9 @@ void hv_wc_drop_asid(HvCpu *cpu, int asid);
 void hv_wc_check_set(int on);
 /* The ASID of the address space this CPU runs (the TTBR0 value's), -1 when none names it. */
 int hv_tlb_current_asid(HvCpu *cpu);
+/* The address space this CPU translates for: its TTBR0 value (table base and ASID), or ~0 when the
+   guest puts the ASID in TTBR1 (TCR.A1) and switches cannot be told apart. */
+uint64_t hv_space_key(HvCpu *cpu);
 /* The guest's panic dump: the walk cache's armed state and last inserts (HV_WC). */
 struct HvMachine;
 void hv_wc_dump(struct HvMachine *m);
@@ -63,6 +66,10 @@ void hv_wc_dump(struct HvMachine *m);
    table-building must never be served from it. */
 void hv_wc_gate_set(int on);
 void hv_kva_hist_dump(FILE *f); /* HV_KVA_HIST, see mmu.c */
+/* One line of the periodic stats: where the kernel's TLB fills are (HV_KVA_HIST), so a run on the
+   device answers where a direct-mapped window (issue #2) would go and how much it would catch.
+   dt_ns is the stats interval; integer only (mmu.c runs with the guest's SIMD registers live). */
+void hv_kva_stats(FILE *f, uint64_t dt_ns);
 /* A big range of kernel VAs: its kernel entries and cached branch targets, not every process's entries. */
 void hv_tlb_flush_kernel_range(HvCpu *cpu, uint64_t va, uint64_t len);
 void hv_tlb_flush_user_range(HvCpu *cpu, uint64_t va, uint64_t len);
@@ -97,11 +104,15 @@ void hv_ijc_drop_asid(HvCpu *cpu, uint16_t asid);
 /* TTBR0 changed: use the new address space's user entries. */
 void hv_ijc_switch(HvCpu *cpu);
 void hv_tlb_flush_va_asid(HvCpu *cpu, uint64_t va, int asid); /* asid -1: every address space */
+void hv_tlb_flush_va_range(HvCpu *cpu, uint64_t va, uint64_t len, int asid); /* asid -1: every address space */
 void hv_tlb_flush_va_page(HvCpu *cpu, uint64_t va, int asid);
 int hv_tlb_check_all(HvCpu *cpu); /* one page: stashes lose only its entries */
 void hv_ijc_drop_va(HvCpu *cpu, uint64_t va, int asid);
 /* Translated code's TLB miss: walk and fill without the full helper (see mmu.c). */
 int hv_tlb_refill(HvCpu *cpu, uint64_t va, uint32_t flags);
+/* A simple GPR load from a device with a SIMD-safe fast_read (HvMmio.fast_read): 0 when completed,
+   1 for the helper. Called from hv_memslow_thunk with the guest's SIMD registers live. */
+int hv_mem_fast_device(HvCpu *cpu, uint64_t va, uint32_t rflags, uint32_t insn, uint64_t pc);
 /* A grouped access's whole-range TLB miss: fill the page for va and say 0 when the hot range
    check (len up to 4096, table 0..2, write bit) now passes, else 1 for the dispatcher's plain block. */
 int hv_tlb_group_refill(HvCpu *cpu, uint64_t va, uint32_t params);

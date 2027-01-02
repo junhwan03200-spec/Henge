@@ -143,6 +143,20 @@ PROGRAM bl_sub
 3:
 END bl_sub
 
+// Repeated calls from one site: after the first return the returned-to block exists, so a
+// return that misses the table resolves it through hv_ijc_resolve and counts as a raw fill.
+PROGRAM callloop
+    mov x0, #0
+    mov x1, #50
+1:  bl 2f
+    subs x1, x1, #1
+    b.ne 1b
+    b 3f
+2:  add x0, x0, x1
+    ret
+3:
+END callloop
+
 PROGRAM simd_fp
     fmov d0, #1.5
     fmov d1, #-2.25
@@ -317,6 +331,14 @@ PROGRAM hoistkick
     mov x0, #0
     mov x4, #0
 END hoistkick
+
+PROGRAM barrier
+    mov x0, #1
+    dsb sy
+    mov x0, #2
+    dsb ish
+    mov x0, #3
+END barrier
 
     .p2align 14
 _xpage_far_fn:

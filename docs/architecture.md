@@ -40,12 +40,18 @@ translated block unchanged. Only these are rewritten:
   and returns go through a per-CPU return table (32768 entries for each flags
   value -- 15-bit index, 8 MB at the front of the HvCpu, with the TLB after it
   at 0x801000; 4x the old table, which collided call sites 32 KB apart). Its user
-  salt is the current address space's id plus a generation, so a process switch
-  keeps each process's returns and switching back finds them, while a user page
-  or range flush bumps the generation; the kernel salt is bumped on kernel
-  mapping changes;
+  salt is the current address space's id plus that process's generation
+  (`ret_gen[cid]`) and a global generation (`ret_gen_all`), so a process switch keeps
+  each process's returns and switching back finds them, while a user page or range
+  flush bumps only the named address space's generation, once per TLBI instruction
+  (not page by page), so other processes' returns stay valid, and a flush of every
+  address space bumps the one global counter instead of walking the process ids (on
+  the CPU itself or from another CPU's thread); the kernel salt is bumped on kernel
+  mapping changes, once per range and only for a range holding EL1 code;
 - system register access, exceptions, and barriers that touch guest state, which
-  call helpers;
+  call helpers; a DSB runs inline unless a broadcast TLBI this CPU posted has an
+  acknowledgement still owed (`HvCpu.tlbi_pend`), in which case `HV_OP_BARRIER`
+  waits for it and then issues the barrier;
 - pointer-authentication instructions, which become a strip or a no-op, since the
   host's keys cannot be the guest's;
 - any instruction that uses a register the translator reserves for itself; those
@@ -73,7 +79,8 @@ The JIT region has two parts (`HV_PIN_MB`). Its tail is the pinned tier: code
 placed there is never evicted, and the ring's segment turn-over only walks the
 front. The kernel's high-address EL1 text (the kernel and its kexts) and the
 dyld shared cache's read-only mapping (an anchored run whose first page carries
-`dyld_v1`) are placed there (`hv_translate_block_pins`), with their own
+`dyld_v1`; in the shared region the descent steps over lazily unpresent cache
+pages to reach that header) are placed there (`hv_translate_block_pins`), with their own
 per-thread chunk and trampoline; a pinned block's exit refuses a direct chain
 into a ring block (the ring's turn-over would leave its B over rewritten code),
 so it either chains within the pinned tier or keeps its slot and stub. A full
@@ -87,10 +94,132 @@ the unit's starts is emitted as a direct B (`put_branch_exit`'s unit link: the
 `site` record's slot is the `HV_TC_SITE_UNIT` marker, with a cold fallback
 exit in the emitted words so the block is correct even before the link is made
 or when a plan is replayed outside a unit). Once all blocks are placed, the unit
-linker patches each link to the target block in the same tier and one
-instruction-cache pass covers them all. The unit's blocks carry `HV_MAKER_UNIT`
-and the pass runs once per page generation and flags (`HvRam.unit`); links that
-fall outside B's reach or to a block the unit did not place keep the fallback.
+linker patches each link to the target block only when that block is in the
+link's own JIT segment (the pinned tier included, which is never evicted), with
+one instruction-cache pass covering them all: a unit link has no slot to
+unchain it, so a link across segments would keep branching into freed code
+after the ring took the target's segment back. The unit's blocks carry
+`HV_MAKER_UNIT` and the pass runs once per page generation and flags
+(`HvRam.unit`); links that fall outside B's reach, cross into another segment,
+or go to a block the unit did not place keep the fallback.
+
+Where the unit pass does not run, `HV_AOT` gives the same pre-placement to the
+translation cache's plans (`hv_translate_precache_page`): a page whose first
+block was just placed has its other plausible starts placed from the cache at
+once — replayed where a plan answers, emitted and placed where it does not —
+and published as plain blocks, instead of only being recorded as plans for a
+later boot (`HV_PRECACHE`'s behaviour, which stays what runs without the knob).
+The pass arrives once per page generation and flags, exactly where the unit
+pass would, so it costs what placing those starts later would, paid earlier;
+it covers an unanchored mapping, a trace or a verbose run, and a region without
+a unit array. It needs a recording translation cache (the app always sets one),
+and it is runtime policy: the emitted words are the same, so it neither changes
+the emitter fingerprint nor refuses a saved cache. The stages it sits between
+are measured by `build/test_aot`, which runs one block of code through the whole
+pipeline and prints what each stage costs: the cold decode+emit+place, the plan
+replay+place in this boot and from the file a previous boot wrote, the hot
+pre-placed run, and the AOT pass. On the build Mac it answers (macOS 15.6.1
+build of 2026-12-29, dyld's 36,065 `__text` blocks): the cold block costs about
+586 ns, the replayed one about 420 ns, and the pre-placed one nothing at all —
+so placement and its exits are most of what remains of a warm block's first
+touch, which is what a plan replay already removed the decoding from.
+
+### The placed-code image
+
+`HV_JIT_IMAGE` (`core/jit_image.c`) goes one step further than the plans: what
+the code cache *placed* is kept across boots, at the offsets it was written
+to. At a save (the timer, the app going away, the machine ending — every caller
+of the translation cache's dump), the live blocks are walked out of the hash in
+batches under the translation lock, each block's plan is read under the cache's
+lock for what the restore cannot see in the placed words (the pool's kinds, the
+sites, the branch records), and the block's words go into `<cache path>.jit`
+beside the ring's own state — the writer's position, the oldest code kept, the
+segments' map, epochs and stamps. The file is refused whole when the emitter's
+fingerprint differs or the region's geometry (size, segments, pinned tier,
+`HV_JIT_CAP` limit) is not what it was written for; every block is refused
+singly when its page no longer holds the bytes it was made from.
+
+The restore rides the stop-the-world flush. The ask is posted the moment this
+boot's text anchor is found (`host/legacy_vmm.c`) — the one point where the
+slide to the recording boot is known — and at the next flush, with every CPU
+parked and the region reset, the blocks go back: each at its recorded JIT word
+offset (the chunk trampolines go back where the blocks' own branches to their
+chunk's loaders name them), the pool rebuilt for this boot (host pointers from
+this boot's mappings, guest addresses moved by the anchor slide, a user mapping
+that moved leaving its blocks to their plans), fresh slot numbers written into
+the stubs and the slots' side state filled as placement fills it, and the exits
+re-chained exactly as placement chains them — same-page exits to blocks that are
+here now, the page units' links within their own segment, everything else left
+on its stub. Then one instruction-cache pass over the extent, and the ring
+continues after it. What this removes is the ~420-550 ns a warm block's first
+touch costs past the lookup (the stage-1' number above): no per-block placement,
+no per-block pool move, no per-block cache maintenance — one copy of the words
+and one barrier for all of them. A block that cannot be restored — its page
+changed, its slots are gone, its mapping has no anchor — is left out, and its
+plan replays as before; nothing falls back on luck.
+
+### Deferred TLB acknowledgement, the async page pass, and fast device reads
+
+`HV_TLBI_DEFER` moves the wait for a broadcast TLBI's remote acknowledgements from
+the TLBI instruction to the guest's DSB after it, which is where the Arm
+architecture puts that completion (`hv_tlbi_defer_sync`, `hv_tlbi_sync_pending`,
+`core/machine.c`). The postings and kicks happen at the TLBI as before; the CPU
+records the (target, sequence) pair, bumps its `HvCpu.tlbi_pend` count and goes
+on. Translated DSB code tests that count inline (`ldr` + `cbnz`), runs the guest's
+own DSB when zero, and otherwise takes the helper op `HV_OP_BARRIER`, which waits
+and issues the barrier. A run of TLBIs between two DSBs therefore syncs once, and
+the round trip overlaps the instructions before the barrier. The list holds 16
+waits (a full list is drained before the next pair is added), WFI drains it before
+sleeping, and `HV_TLBI_DEFER=0` waits at the TLBI itself. Separately, an `ASIDE1`
+naming an address space other than the running one no longer flushes the live
+user TLB: only the running space's entries are ever live (the others are in its
+stashes), so such a TLBI drops only the named space's stash, its walks
+(`hv_wc_drop_asid`) and its branch-cache targets, leaving the running process's
+entries intact (`core/sysreg.c`).
+
+`HV_ASYNC` runs the page pass (the unit pass, or `HV_AOT`'s cached starts) on a
+worker thread at utility class instead of on the translating CPU's thread
+(`hv_page_async_enqueue`, `page_async_loop` in `core/machine.c`;
+`hv_translate_page_async` in `core/translate.c`), so an app launch does not pay
+the pass on its own vCPU. The queue is a bounded FIFO (512 pages): with no worker
+the pass runs inline, and when the worker is behind the page is dropped (its
+blocks still translate on demand). The worker checks the page's generation when
+it starts, and the unit pass stamps a page with a compare-exchange so a racing
+CPU and worker run it once. Because the worker is not one of the CPUs an
+eviction parks, its publishes also check, under the translation lock, that the
+full-flush generation and the placed segment's epoch still match (`placed_stale`,
+`core/translate.c`): a block or unit link whose segment was taken back (or is
+being taken back) is discarded instead of published into code the writer is
+refilling, and an exit whose early-chained target's segment epoch moved is put
+back on its stub. `evict_begin` holds the translation lock from before phase 0's
+hash unlink to the state flip, so the worker's hash insert and incoming-list
+append cannot race them. The worker's placement itself also takes the translation
+lock (`hv_translate_place` when `hv_self` is NULL, around `chunk_take` and the code
+writes), and `evict_drain` holds it across the state flip and `hv_jit_evict_done`:
+the worker's reservation and writes cannot straddle an epoch bump or the handover
+of the segment to the writer, which would let its code land in a segment already
+refilled under a live block. A full flush's ring reset and image restore are under
+the same lock. A stale placement whose full-flush generation changed leaves the
+slot numbers the flush restarted alone (`discard_placed_slots`) instead of clearing
+indices a new block may own.
+
+`HvMmio.fast_read` lets a device answer a simple GPR load without the helper's
+save and restore of all 32 Q registers: `hv_mem_fast_device` (`core/mmu.c`,
+compiled `-mgeneral-regs-only`) runs in the TLB-miss slow path with the guest's
+SIMD live and completes the load when the device has a callback that is itself
+general-registers-only and call-free. The AES engine's first page provides one
+for its status registers (`devices/aes_fast.c`); FIFO writes and every other
+device access still take the helper. The AES DATA command no longer mallocs a
+buffer per command (one scratch buffer kept on the device, and a command whose
+source and destination do not overlap is encrypted/decrypted straight into the
+guest's destination).
+
+The translation-cache format is version 29: the outlined shared thunks (`HV_OUTLINE`) have blocks
+branch to new chunk trampoline entries (their rel targets name the longer trampoline), a constant
+that fits one MOVZ/MOVN leaves the pool, IC IVAU reads the main RAM's code-page pointer from the
+HvCpu instead of a pool value, the group scan runs past in-block conditional branches and to the
+block limit, and superblocks go to the block limit, so a version 28 file is refused whole and
+made again.
 
 
 The out-of-line TLB-miss slow paths are shared: each memory access carries a two-word descriptor in the pool
@@ -241,14 +370,22 @@ mode do not change.
 
 A device-shaped Mac screen also follows the host's rotation on this device: the app swaps its
 guest display's width and height (`henge_vm_set_display_swap` in `ios/Henge/Native/henge-vm.c`
-→ `hv_vm_set_display_swap` in `host/vm.c` → `hv_pvg_lite_apply_swap` in `devices/pvg_lite.c`),
-rewriting the page's physical size (+0x14, +0x24, +0x28) and mode ladder with the swapped
-dimensions, advancing the mode-list sequence (+0x200), marking the ack pending (+0xfa9, +0xfc0)
-and raising the mode-change event (+0x100 bit 4) with the GPU interrupt pended. A page first
-written while the host is already turned starts in the turned size, and a restored snapshot
-page takes the current orientation on resume. A fixed 16:9 screen and a Mac on an external
-display keep their own shape; the session's layout, pointer grid, loupe and previews read the
-live mode size (`displayAspect` / `displayPixels` in `ios/Henge/SessionView.swift`).
+→ `hv_vm_set_display_swap` in `host/vm.c` → `hv_pvg_lite_apply_swap` in `devices/pvg_lite.c`).
+The swap follows the host framework's unplug path (`PGDisplayDescriptor.optIntoUsingUnplugMethod`):
+the page's mode count (+0x208) is cleared and the unplug event (+0x100 bit 8) is raised, which
+makes the guest's AppleParavirtDisplay call `destroyDisplayAttributes` and tell its clients; about
+100 ms later (`swap_advance`, run from the refresh thread and CPU 0's tick) the turned physical
+size (+0x14, +0x24, +0x28) and mode ladder are written, the mode-list sequence (+0x200) advances,
+the configuration epoch (+0x58, read by `createDisplayAttributes` as `configEpoch`) is bumped,
+the ack is marked pending (+0xfa9, +0xfc0) and the mode-change event (+0x100 bit 4) is raised
+with the GPU interrupt pended. The refresh event (+0x100 bit 8, which Henge's vblank raises at
+the mode rate and whose guest handler also destroys the display attributes) is held off for a
+second afterwards (`vblank_hold_until`) so the rebuilt attributes stay up long enough for
+WindowServer to read the new mode list and switch the mode. A page first written while the host
+is already turned starts in the turned size, and a restored snapshot page takes the current
+orientation on resume. A fixed 16:9 screen and a Mac on an external display keep their own shape;
+the session's layout, pointer grid, loupe and previews read the live mode size (`displayAspect` /
+`displayPixels` in `ios/Henge/SessionView.swift`).
 
 The built-in signals now number three: page flag +0x60, gfx register +0x1234 port
 type internal, and the page's `BuiltIn` attribute. The tree also carries the

@@ -16,13 +16,14 @@
 /* ID registers: only features the translator handles. Host features are a
    superset (Apple M1 and later), so copied instructions always exist. */
 #define ID_AA64PFR0  0x1100000001110011ull /* EL0/EL1 AArch64, FP+AdvSIMD with FP16, GICv3 sysregs, CSV2, CSV3 */
-#define ID_AA64ISAR0 0x0011100110212120ull /* AES+PMULL, SHA1, SHA2/512, CRC32, LSE, RDM, SHA3, DotProd, FHM, FlagM */
+#define ID_AA64PFR1  0x0000000000000001ull /* BT (BTI hints already run as NOPs) */
+#define ID_AA64ISAR0 0x0211100110212120ull /* AES+PMULL, SHA1, SHA2/512, CRC32, LSE, RDM, SHA3, DotProd, FHM, FlagM, TLBIRANGE */
 #define ID_AA64ISAR1 0x0000001110211011ull /* DPB, PAuth (no-op), JSCVT, FCMA, LRCPC2, PACGA, FRINTTS, SB */
-#define ID_AA64MMFR0 0x0000000000100025ull /* 48-bit PA, 16-bit ASID, 4K/16K/64K granules */
+#define ID_AA64MMFR0 0x1000000000100025ull /* 48-bit PA, 16-bit ASID, 4K/16K/64K granules, ECV (CNTVCTSS/CNTPCTSS) */
 #define ID_AA64MMFR1 0x0000000000111000ull /* HPDS, LOR, PAN */
+#define ID_AA64MMFR2 0x0001000100000000ull /* LSE2 (AT=1), TTL */
 #define ID_AA64DFR0  0x0000000000000006ull /* Armv8 debug, no PMU */
 #define MIDR         HV_MIDR               /* Apple; a configuration constant for now */
-#define CTR_EL0      HV_CTR_EL0            /* 64-byte lines, PIPT I-cache, IDC */
 #define CLIDR        0x0a200023ull         /* L1 split, L2 unified */
 #define CNTFRQ       HV_CNTFRQ
 
@@ -76,7 +77,6 @@ static int read_reg(HvCpu *cpu, uint32_t reg, uint64_t *v) {
         *v = m->icc_read ? m->icc_read(m, cpu, reg) : 0; /* the GIC locks itself */
         return 0;
     }
-    uint64_t now = counter();
     switch (reg) {
     case R(3, 3, 4, 2, 0): *v = cpu->nzcv & 0xf0000000; return 0;
     case R(3, 3, 4, 2, 1): *v = cpu->daif; return 0;
@@ -110,7 +110,7 @@ static int read_reg(HvCpu *cpu, uint32_t reg, uint64_t *v) {
         /* This CPU's own timer raises its line at the dispatcher's ticks. xnu's idle loop, when the next timer is
            too close to sleep for, polls this register with interrupts masked inside chained blocks, which reach no
            tick: on an iPad it polled millions of times a second until the 1 ms kicker came. */
-        if (cpu->timer_due && m->timer_tick && now >= cpu->timer_due) cpu->timer_due = m->timer_tick(m, cpu);
+        if (cpu->timer_due && m->timer_tick && counter() >= cpu->timer_due) cpu->timer_due = m->timer_tick(m, cpu);
         *v = (cpu->pc_state && cpu->pc_state->irq_line ? 1u << 7 : 0) | (cpu->pc_state && cpu->pc_state->fiq_line ? 1u << 6 : 0);
         return 0;
     case R(3, 0, 13, 0, 1): *v = cpu->contextidr_el1; return 0;
@@ -127,12 +127,14 @@ static int read_reg(HvCpu *cpu, uint32_t reg, uint64_t *v) {
     case R(3, 0, 0, 0, 5): *v = cpu->mpidr; return 0;
     case R(3, 0, 0, 0, 6): *v = 0; return 0;                             /* REVIDR */
     case R(3, 0, 0, 4, 0): *v = ID_AA64PFR0; return 0;
+    case R(3, 0, 0, 4, 1): *v = ID_AA64PFR1; return 0;
     case R(3, 0, 0, 5, 0): *v = ID_AA64DFR0; return 0;
     case R(3, 0, 0, 6, 0): *v = ID_AA64ISAR0; return 0;
     case R(3, 0, 0, 6, 1): *v = ID_AA64ISAR1; return 0;
     case R(3, 0, 0, 7, 0): *v = ID_AA64MMFR0; return 0;
     case R(3, 0, 0, 7, 1): *v = ID_AA64MMFR1; return 0;
-    case R(3, 3, 0, 0, 1): *v = CTR_EL0; return 0;
+    case R(3, 0, 0, 7, 2): *v = ID_AA64MMFR2; return 0;
+    case R(3, 3, 0, 0, 1): *v = hv_ctr_el0(); return 0;
     case R(3, 3, 0, 0, 7): *v = 4; return 0;                             /* DCZID: 64-byte DC ZVA */
     case R(3, 1, 0, 0, 1): *v = CLIDR; return 0;
     case R(3, 1, 0, 0, 7): *v = 0; return 0;                             /* AIDR */
@@ -142,13 +144,13 @@ static int read_reg(HvCpu *cpu, uint32_t reg, uint64_t *v) {
 
     /* Generic timer */
     case R(3, 3, 14, 0, 0): *v = CNTFRQ; return 0;
-    case R(3, 3, 14, 0, 1): case R(3, 3, 14, 0, 5): *v = now; return 0;
-    case R(3, 3, 14, 0, 2): case R(3, 3, 14, 0, 6): *v = now - cpu->cntvoff; return 0;
-    case R(3, 3, 14, 2, 0): *v = (uint32_t)(cpu->cntp_cval - now); return 0;
-    case R(3, 3, 14, 2, 1): *v = timer_ctl(cpu->cntp_ctl, cpu->cntp_cval, now); return 0;
+    case R(3, 3, 14, 0, 1): case R(3, 3, 14, 0, 5): *v = counter(); return 0;
+    case R(3, 3, 14, 0, 2): case R(3, 3, 14, 0, 6): *v = counter() - cpu->cntvoff; return 0;
+    case R(3, 3, 14, 2, 0): *v = (uint32_t)(cpu->cntp_cval - counter()); return 0;
+    case R(3, 3, 14, 2, 1): *v = timer_ctl(cpu->cntp_ctl, cpu->cntp_cval, counter()); return 0;
     case R(3, 3, 14, 2, 2): *v = cpu->cntp_cval; return 0;
-    case R(3, 3, 14, 3, 0): *v = (uint32_t)(cpu->cntv_cval - (now - cpu->cntvoff)); return 0;
-    case R(3, 3, 14, 3, 1): *v = timer_ctl(cpu->cntv_ctl, cpu->cntv_cval, now - cpu->cntvoff); return 0;
+    case R(3, 3, 14, 3, 0): *v = (uint32_t)(cpu->cntv_cval - (counter() - cpu->cntvoff)); return 0;
+    case R(3, 3, 14, 3, 1): *v = timer_ctl(cpu->cntv_ctl, cpu->cntv_cval, counter() - cpu->cntvoff); return 0;
     case R(3, 3, 14, 3, 2): *v = cpu->cntv_cval; return 0;
     }
     /* GIC CPU interface (ICC_*_EL1): handled above. */
@@ -404,8 +406,7 @@ void hv_tlbi_apply(HvCpu *cpu, uint32_t op1, uint32_t crn, uint32_t crm, uint32_
             }
         } else {
             uint64_t first = va & ~((1ull << HV_TLB_PAGE_BITS) - 1);
-            for (uint64_t p = first; p < va + len; p += 1ull << HV_TLB_PAGE_BITS)
-                hv_tlb_flush_va_asid(cpu, p, all_asids ? -1 : (int)(xt >> 48));
+            hv_tlb_flush_va_range(cpu, first, len, all_asids ? -1 : (int)(xt >> 48));
             /* The stashes once for the whole range, not once per page: the page
                loop's flush_va_asid drops only the TLB slots and the branch cache. */
             if (!((va >> 55) & 1))
@@ -419,19 +420,20 @@ void hv_tlbi_apply(HvCpu *cpu, uint32_t op1, uint32_t crn, uint32_t crm, uint32_
         int all_asids = op2 == 3 || op2 == 7; /* VAAE1, VAALE1 */
         hv_tlb_flush_va_page(cpu, va, all_asids ? -1 : (int)(xt >> 48));
     } else if (by_asid) {
-        /* An ASIDE1 drops one address space's user entries, and the live TLB is not guaranteed to
-           hold only the current space's: a switch stashes the old space's entries and brings them
-           back, and the space an ASID names can still be live here. Deciding that it cannot be --
-           and flushing only when the ASID matches ttbr0_el1's -- left those entries live for a page
-           the guest had unmapped, which the HV_SWITCH_FLUSH=2 check caught as `live entry ... is out
-           of date: no mapping`. Flush as before: the check is the one place that leaves a flush out,
-           and only when it has walked every entry and found nothing stale. */
-        hv_tlb_flush_user(cpu);
-        hv_tlb_stash_drop(cpu, (int)(xt >> 48));
-        hv_wc_drop_asid(cpu, (int)(xt >> 48)); /* the named space's walks too, running or not */
+        /* An ASIDE1 drops one address space's user entries. Only the running space's entries can be
+           in the live TLB (a process switch stashes the old space and restores the new); a named
+           ASID that is not the current one therefore leaves the live entries alone and drops only its
+           stash, its walks and its branch-cache targets. It used to flush every live user entry here,
+           refilling the running process's TLB for a TLBI that never named it. Without ASIDs (TCR.A1)
+           every switch looks the same, so the live half still goes. */
+        int named = (int)(xt >> 48);
+        int cur = hv_tlb_current_asid(cpu);
+        if (cur < 0 || cur == named) hv_tlb_flush_user(cpu);
+        hv_tlb_stash_drop(cpu, named);
+        hv_wc_drop_asid(cpu, named); /* the named space's walks too, running or not */
         cpu->m->stats.reset_why[1]++;
         if (cpu->m->stats_interval) cpu->m->stats.ijc_reset_kind[2]++;
-        hv_ijc_drop_asid(cpu, (uint16_t)(xt >> 48));
+        hv_ijc_drop_asid(cpu, (uint16_t)named);
     } else {
         if (cpu->m->log >= 2)
             fprintf(stderr, "tlbi-all S1_%u_C%u_C%u_%u pc %llx\n", op1, crn, crm, op2, (unsigned long long)pc);
@@ -446,17 +448,19 @@ void hv_tlbi_apply(HvCpu *cpu, uint32_t op1, uint32_t crn, uint32_t crm, uint32_
            (1-2 ms on the phone), up to 26 a second in a login's busiest windows, while other CPUs wait on this one for
            their TLBIs; none of those checks (thousands, every phone session) ever found an entry out of date. */
         /* HV_SWITCH_FLUSH=3: under emulation the same flush often comes later than 20 us (the phone: 30-100/s at
-           20-200 us, each emptying every TLB and branch cache of the CPU): up to 200 us it is left out too, if it is at
-           a PC already seen within 20 us of a TTBR0 change, i.e. the same instruction in xnu's switch path. */
+           20-200 us, each emptying every TLB and branch cache of the CPU): up to 500 us it is left out too, if it is at
+           a kernel-half PC already seen within 20 us of a TTBR0 change, i.e. the same instruction in xnu's switch
+           path. The PCs recorded are only the kernel's (bit 55 set): early boot fills the four slots this once had
+           with boot-time user PCs and starved every steady-state switch flush after them. */
         static _Thread_local uint32_t nth;
         int late = 0;
-        if (crm == 7 && hv_knob[HV_K_SWITCHFLUSH] >= 3 && since_switch >= 480 && since_switch < 4800) {
-            for (int i = 0; i < 4; i++)
+        if (crm == 7 && hv_knob[HV_K_SWITCHFLUSH] >= 3 && (pc >> 55) & 1 && since_switch >= 480 && since_switch < 12000) {
+            for (int i = 0; i < 16; i++)
                 if (__atomic_load_n(&cpu->m->switch_flush_pc[i], __ATOMIC_RELAXED) == pc) late = 1;
         }
-        if (crm == 7 && hv_knob[HV_K_SWITCHFLUSH] >= 3 && since_switch < 480) {
+        if (crm == 7 && hv_knob[HV_K_SWITCHFLUSH] >= 3 && (pc >> 55) & 1 && since_switch < 480) {
             int known = 0;
-            for (int i = 0; i < 4 && !known; i++) {
+            for (int i = 0; i < 16 && !known; i++) {
                 uint64_t have = __atomic_load_n(&cpu->m->switch_flush_pc[i], __ATOMIC_RELAXED), zero = 0;
                 if (have == pc) known = 1;
                 else if (!have && __atomic_compare_exchange_n(&cpu->m->switch_flush_pc[i], &zero, pc, 0, __ATOMIC_RELAXED, __ATOMIC_RELAXED)) known = 1;
@@ -564,26 +568,37 @@ int hv_sysreg_sys(HvCpu *cpu, uint32_t insn, uint64_t pc) {
             } else if (by_va) {
                 npages = 1;
             }
+            /* A drop that raced a page walk or cache fill of c's (they are short) is tried again
+               until the walk ends or this budget runs out; then c does it, and we wait. The
+               old four tries of 64 yields lasted a few hundred ns, so a drop that met a walk
+               almost always went to c: the 2026-12-31 log had 4.7-8.8K posted TLBIs/s and
+               `tlbi acks` waiting up to 94% of one CPU (a posted TLBI costs a cross-CPU kick
+               and a sleep in hv_cpu_sync), while a walk is over in a few us. */
+            const uint64_t retry_ticks = 480; /* 20 us at 24 MHz */
             uint64_t seq[HV_MAX_CPUS] = {0};
             for (int i = 0; i < m->ncpus; i++) {
                 HvCpu *c = m->cpus[i];
                 if (!c || c == cpu) continue;
-                /* Done from here entirely if it can be; else c does it, and we wait.
-                   A drop that raced a page walk or cache fill of c's (they are
-                   short) is tried again a few times first. */
+                /* Done from here entirely if it can be; else c does it, and we wait. */
                 int done = npages > 0, why = !npages ? (by_range ? 1 : 2) : 0;
                 if (done && npages > 1 && hv_knob[HV_K_RANGEDROP] > 0) {
-                    int r = 0;
-                    for (int t = 0; t < 4 && (r = hv_tlbi_drop_remote_range(c, va, npages, asid)) == 0; t++)
+                    uint64_t until = mach_absolute_time() + retry_ticks;
+                    int r = hv_tlbi_drop_remote_range(c, va, npages, asid);
+                    while (r == 0 && mach_absolute_time() < until) {
                         for (int s = 0; s < 64; s++) __asm__ volatile("yield");
+                        r = hv_tlbi_drop_remote_range(c, va, npages, asid);
+                    }
                     done = r == 1;
                     if (r < 0) why = 3;
                 }
                 else for (uint64_t p = 0; done && p < npages; p++) {
                     uint64_t pva = va + (p << HV_TLB_PAGE_BITS);
-                    int r = 0;
-                    for (int t = 0; t < 4 && (r = hv_tlbi_drop_remote_va(c, pva, asid)) == 0; t++)
+                    uint64_t until = mach_absolute_time() + retry_ticks;
+                    int r = hv_tlbi_drop_remote_va(c, pva, asid);
+                    while (r == 0 && mach_absolute_time() < until) {
                         for (int s = 0; s < 64; s++) __asm__ volatile("yield");
+                        r = hv_tlbi_drop_remote_va(c, pva, asid);
+                    }
                     done = r == 1;
                     if (r < 0) why = 3;
                 }
@@ -591,8 +606,12 @@ int hv_sysreg_sys(HvCpu *cpu, uint32_t insn, uint64_t pc) {
                 if (m->stats_interval) hv_cpu_stats(cpu)->posted_kind[why]++;
                 seq[i] = hv_cpu_post_tlbi(c, op1, crn, crm, op2, xt);
             }
+            /* The wait for these acknowledgements belongs to the DSB after the TLBI, not to the TLBI
+               itself (HV_TLBI_DEFER): defer them so a run of TLBIs syncs once and the round trip
+               overlaps the instructions before the barrier. hv_tlbi_defer_sync waits at once when the
+               knob is off. */
             for (int i = 0; i < m->ncpus; i++)
-                if (seq[i]) hv_cpu_sync(cpu, m->cpus[i], seq[i]);
+                if (seq[i]) hv_tlbi_defer_sync(cpu, m->cpus[i], seq[i]);
         }
         return 0;
     }

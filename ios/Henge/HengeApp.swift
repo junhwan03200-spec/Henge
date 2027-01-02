@@ -75,8 +75,11 @@ struct RootView: View {
     /// lost. Set by the action's own path, cleared when the flight ends.
     @State private var startPending = false
     /// Where each hero picture sits in the window, in global points: the start's flying
-    /// copy leaves from exactly that rectangle, corner radius and all.
-    @State private var previewFrames: [UUID: CGRect] = [:]
+    /// copy leaves from exactly that rectangle, corner radius and all. Kept in a box, not
+    /// state: the preference lands here on every scroll frame, and only the flights read
+    /// it (startPressed, startMac, closeSession) when they are asked for — a state copy
+    /// re-ran the whole root for every frame of a scroll to keep itself current.
+    @State private var previewStore = PreviewFrameStore()
     @State private var tab = Tab.macs
     /// The page the screen shows, and whether it is leaving: a switch fades the page
     /// leaving to nothing first, and `pageOn` takes the chosen one exactly then — the
@@ -127,12 +130,6 @@ struct RootView: View {
     /// pushed pages' navigation bars change the stacks' insets, and this one is constant,
     /// so HomeView pins its top against it and nothing shifts under a push.
     @State private var windowTopInset: CGFloat = 0
-    /// The pill's top edge in the window, measured at the pill itself: the iPhone bottom
-    /// edge (`bottomEdge`) ends here, so its dissolve runs above the pill instead of
-    /// washing over it. The pill sits in a safe-area inset, which the bottom-anchored
-    /// overlay behind it does not read, so the edge is lifted by measurement, not layout.
-    /// Nil until the pill's first measure, so the edge never flies on a zero.
-    @State private var pillTopY: CGFloat?
     @AppStorage(DeskAppearance.key) private var appearance = DeskAppearance.system
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.colorScheme) private var colorScheme
@@ -182,10 +179,15 @@ struct RootView: View {
                     // The page's own colour fades up over the last of the page, behind the
                     // pill: the iPad's scroll edge, at the other end of the window.
                     //
-                    // The pill is a safe-area inset, not a row below the pages in the
-                    // stack: it sits over the pages, so content scrolls beneath it and the
-                    // thin material lets the views show through — as on iPad — and the
-                    // inset keeps the scroll's end above the pill without a cut line.
+                    // The pill is root chrome, beside the pages in this stack as the iPad's
+                    // is at the top: over the pages, so content scrolls beneath it and the
+                    // thin material lets the views show through — as on iPad. The pill's
+                    // old safe-area inset kept the scroll's end above it without a cut
+                    // line, and its clearance stays as an inset on the pages themselves.
+                    // Root chrome is also what the wash needs: hung inside the inset, it
+                    // was clipped to the pill's own band and never read behind the pill's
+                    // material; beside the pages it runs from the window's bottom edge,
+                    // under the pill, over the pages.
                     //
                     // The top edge is the iPad's scroll edge at this end: it stays hidden
                     // at the top of a page (the page's own colour is all there is) and
@@ -193,31 +195,33 @@ struct RootView: View {
                     // pinned title is readable over content scrolling under it.
                     ZStack(alignment: .top) {
                         pages
+                            // The pill's clearance, as its old inset gave it: the pill's
+                            // own 64 points and the four that were under it.
+                            .safeAreaInset(edge: .bottom, spacing: 0) {
+                                Color.clear.frame(height: 68)
+                            }
                         // As on iPad: the preview flies above the page and its idle title,
                         // and under the top gradient and a pinned mini title.
                         bootZoomOverlay
                             .zIndex(1)
                         topEdge
                             .zIndex(2)
+                        // The wash: over the pages, under the pill.
+                        bottomEdge
+                            .frame(maxHeight: .infinity, alignment: .bottom)
+                            .zIndex(2)
                         // The pinned title draws above the top edge, as on iPad — always
                         // present, handed over in one frame at the pin.
                         pageTitle
                             .zIndex(3)
-                    }
-                    .overlay(alignment: .bottom) {
-                        // The dissolve's lowest edge is the pill's top, not the window's
-                        // bottom: the band stops where the pill begins, as the iPad's edge
-                        // stands beside its pill. The lift is the pill's own measured top
-                        // against the overlay's own bottom — both in the window's space —
-                        // so no layout constant and no safe-area read stands in for it.
-                        GeometryReader { geo in
-                            bottomEdge
-                                .frame(maxHeight: .infinity, alignment: .bottom)
-                                .offset(y: pillTopY.map { $0 - geo.frame(in: .global).maxY } ?? 0)
-                        }
-                    }
-                    .safeAreaInset(edge: .bottom, spacing: 0) {
-                        tabBar.padding(.bottom, 4)
+                        // The pill, over the wash: bottom-anchored at the window's bottom
+                        // edge (the stack is full-bleed, as the pages' own colour is), its
+                        // bottom fourteen points up — above the home indicator, whose line
+                        // draws over its glass as it does over the native bar's.
+                        tabBar
+                            .frame(maxHeight: .infinity, alignment: .bottom)
+                            .padding(.bottom, 14)
+                            .zIndex(3)
                     }
                 }
             }
@@ -295,9 +299,9 @@ struct RootView: View {
             titleBlock = block
         }
         .onPreferenceChange(PreviewFrameKey.self) { frames in
-            // Where the hero's pictures sit: the start's flying copy leaves from exactly
+            // Where the hero pictures sit: the start's flying copy leaves from exactly
             // these rectangles. Frames are kept for Macs that are off screen.
-            for (id, frame) in frames where frame.width > 0 { previewFrames[id] = frame }
+            for (id, frame) in frames where frame.width > 0 { previewStore.frames[id] = frame }
         }
         // The pill's choice switches the page, but not at once: the page leaving fades
         // to nothing first, and the chosen one arrives the moment it has (`switchPage`).
@@ -312,13 +316,13 @@ struct RootView: View {
             for _ in 0..<100 {
                 guard !Task.isCancelled else { return }
                 if JITBootstrap.prewarmed || JITBootstrap.isLive {
-                    jit.objectWillChange.send()
+                    jit.noteReady()
                     return
                 }
                 if JITBootstrap.debuggedFlag || JITBootstrap.canGrantOwnJIT {
                     JITBootstrap.prewarm()
-                    // Readiness lives outside the observable coordinator.
-                    jit.objectWillChange.send()
+                    // Readiness lives outside the observable coordinator; it publishes here.
+                    jit.noteReady()
                     return
                 }
                 do { try await Task.sleep(nanoseconds: 100_000_000) }
@@ -417,8 +421,8 @@ struct RootView: View {
     /// before the page's fade draws its first frame for the same reason.
     private func closeSession() {
         guard let mac = running, !sessionDown else { return }
-        guard !reduceMotion, previewFrames[mac.id] != nil,
-              let picture = UIImage(contentsOfFile: MacPreview.file(for: mac).path) else {
+        guard !reduceMotion, previewStore[mac.id] != nil,
+              let picture = MacPreview.image(for: mac) else {
             running = nil
             // The page comes back as the session goes, even when there was no preview to
             // fly: a close that left `pageHidden` set hid every page behind it. Its size
@@ -484,8 +488,8 @@ struct RootView: View {
         if down {
             guard running == nil, BootFlight.shared.mac == nil,
                   BootFlight.shared.pressed == nil else { return }
-            let image = UIImage(contentsOfFile: MacPreview.file(for: mac).path)
-            guard !reduceMotion, image != nil, previewFrames[mac.id] != nil else { return }
+            let image = MacPreview.image(for: mac)
+            guard !reduceMotion, image != nil, previewStore[mac.id] != nil else { return }
             BootFlight.shared.bounce = 1
             BootFlight.shared.image = image
             BootFlight.shared.pressed = mac
@@ -523,8 +527,8 @@ struct RootView: View {
         // the zoom picks up from it the moment it lifts — it scales up at once, with no
         // give to wait out after the tap. The press's hold ends here.
         if BootFlight.shared.pressed?.id == mac.id, BootFlight.shared.mac == nil, !zoomOut {
-            let image = UIImage(contentsOfFile: MacPreview.file(for: mac).path)
-            if reduceMotion || image == nil || previewFrames[mac.id] == nil {
+            let image = MacPreview.image(for: mac)
+            if reduceMotion || image == nil || previewStore[mac.id] == nil {
                 // The preview cannot fly after all: the bounce comes back and the start
                 // falls to the plain path below.
                 BootFlight.shared.pressed = nil
@@ -538,8 +542,8 @@ struct RootView: View {
             }
         }
         guard BootFlight.shared.mac == nil else { return }
-        let image = UIImage(contentsOfFile: MacPreview.file(for: mac).path)
-        guard !reduceMotion, image != nil, previewFrames[mac.id] != nil else {
+        let image = MacPreview.image(for: mac)
+        guard !reduceMotion, image != nil, previewStore[mac.id] != nil else {
             // No preview to fly (or Reduce Motion): the session opens with its own fade-in.
             // The page and the pill are hidden first so `pageHidden` means one thing —
             // a session is up — and the pill fades back in with the page when it closes
@@ -628,16 +632,17 @@ struct RootView: View {
     /// drawn from `BootFlight.shared` (`BootZoomOverlay`): the press-down that fills it
     /// re-renders the overlay alone, nothing under the pressed button.
     private var bootZoomOverlay: some View {
-        BootZoomOverlay(zoomOut: zoomOut, previewFrames: previewFrames)
+        BootZoomOverlay(zoomOut: zoomOut, frames: previewStore)
     }
 
     /// One tab's page, kept alive so its state survives a switch. It fades in with the same
     /// spring the Home page arrives with, and comes up from 0.9 while it does. The scale is
     /// anchored at the top-left and the page's frame is made larger by the same scale, so
-    /// the scaled page draws out of its bounds and still renders the whole slot: nothing
-    /// at the bottom of the screen is left bare until the settle finishes. Both are worked
-    /// out from one progress (`PageArrive`), so the rendered page is the slot's size at
-    /// every frame. The spring carries no bounce (`DeskMotion.arrive`): a bouncy one
+    /// the scaled page draws out of its bounds and still renders the whole slot: nothing at
+    /// the bottom of the screen is left bare until the settle finishes, on a phone as on an
+    /// iPad. The column caps at the slot's own width (the `deskPageWidth` environment), so
+    /// descriptions keep one line wrap through the settle (`PageArrive`). The spring
+    /// carries no bounce (`DeskMotion.arrive`): a bouncy one
     /// carried the scale a few points past the page's own bounds, and the lower part of
     /// the incoming view was cut off by the window's edge for a moment.
     ///
@@ -664,14 +669,15 @@ struct RootView: View {
                 let size = geo.size
                 content
                     // The page fills its slot before the fade, so the layer always has the
-                    // whole page's bounds. Its settle (0.9 up to 1, anchored top-left) is
-                    // worked out with its frame made larger by the same scale — drawn out
-                    // of its bounds — so the scaled page always renders the whole slot:
-                    // a 0.9 page over a 100% frame left the bottom of the screen empty
-                    // until the settle finished. Both are one `Animatable` progress, so
-                    // the rendered size is the slot's at every frame of the spring. The
-                    // settle follows `pageOn`, not the pill's choice: the page arriving
-                    // is the one the screen has taken, once the one leaving has gone.
+                    // whole page's bounds. Its settle (0.9 up to 1, anchored top-left) fills
+                    // the slot at every moment by enlarging the frame with the scale, while
+                    // the column caps at the slot's own width so its descriptions do not
+                    // re-wrap mid-settle (`PageArrive`, and the `deskPageWidth` environment
+                    // the frame carries in). Both are one
+                    // `Animatable` progress. The settle follows `pageOn`, not the pill's
+                    // choice: the page arriving is the one the screen has taken, once the
+                    // one leaving has gone.
+                    .environment(\.deskPageWidth, size.width)
                     .modifier(PageArrive(t: pageOn == t ? 1 : 0, size: size))
             }
         }
@@ -922,8 +928,11 @@ struct RootView: View {
 
     /// The scroll edge behind the pill on iPhone: the page's own colour runs from 80% at
     /// the very bottom up to nothing, so content scrolling under the pill dissolves
-    /// into the page as it does at the iPad's edge. The iPad's edge, at the other end
-    /// of the window; the gradient alone shades it, with no blur.
+    /// into the page as it does at the iPad's edge. Root chrome beside the pill — drawn
+    /// over the pages, under the pill itself — and bottom-anchored at the window's bottom
+    /// edge: the stack is full-bleed, as the pages' own colour is, so the wash covers the
+    /// pill's whole band and runs 18 points above it. The gradient alone shades it, with
+    /// no blur.
     private var bottomEdge: some View {
         // The page's colour while the zoom flies, as the page's own is.
         let page = zoomOut ? Desk.zoomPage : Desk.page
@@ -958,16 +967,6 @@ struct RootView: View {
         TabPill(tab: $tab, reselect: { popToRoot[$0, default: 0] += 1 },
                 accent: accentBlend?.accent, accentLight: accentBlend?.accentLight)
             .padding(.horizontal, 16)
-            // Where the pill's top edge stands in the window, for the iPhone bottom edge
-            // to end at (`bottomEdge`'s `pillTopY`). Measured here, at the pill, because
-            // the safe-area inset it lives in is invisible to the overlay it floats over.
-            .background {
-                GeometryReader { geo in
-                    Color.clear
-                        .onAppear { pillTopY = geo.frame(in: .global).minY }
-                        .onChange(of: geo.frame(in: .global).minY) { pillTopY = $0 }
-                }
-            }
             // While the preview takes the screen the pill leaves upward out of the view —
             // the zoom draws under it, never over it — fully opaque on the way up; once the
             // session is up (`pageHidden`), it is simply gone.
@@ -979,11 +978,13 @@ struct RootView: View {
 }
 
 /// A page's settle as one animatable progress `t` — 0 at rest for a tab not on (the page
-/// drawn 0.9, out of bounds by its frame, so the slot is still filled edge to edge), 1 on
-/// the tab on (full size) — so the frame and the scale are worked out together and the
-/// rendered page is always the slot's size: the bottom of the screen keeps its content
-/// through the whole settle instead of baring a strip of the page's own colour until the
-/// spring completes.
+/// drawn 0.9), 1 on the tab on (full size). The frame is made larger by the scale, so the
+/// scaled page renders the whole slot edge to edge at every moment of the settle — full
+/// width things draw out of the rectangle and nothing at the bottom of the screen is left
+/// bare until it finishes, on a phone as on an iPad. The column keeps one width
+/// throughout: `deskColumn` caps at the slot's own width (the `deskPageWidth`
+/// environment), so a phone's descriptions lay out once, at the phone's width, and never
+/// re-wrap mid-settle, as an iPad's have never done under its 680-point cap.
 /// Not private: the session's Details page arrives the same way (`SessionView`'s overlay).
 struct PageArrive: ViewModifier, Animatable {
     var t: Double
@@ -1037,6 +1038,22 @@ struct PageArrive: ViewModifier, Animatable {
     @Published var bounce: Double = 1
 }
 
+/// Where each hero picture sits in the window, kept without invalidating anything: the
+/// preference writes land here on every scroll frame, and the flights read the box when
+/// they are asked for. A state copy re-ran the whole root for every frame of a scroll to
+/// keep itself current; the flights need the frames at their own moment, not the root
+/// re-rendering for every scroll to hold them.
+///
+/// Where each hero picture sits in the window, kept without invalidating anything: the
+/// preference writes land here on every scroll frame, and the flights read the box when
+/// they are asked for. A state copy re-ran the whole root for every frame of a scroll to
+/// keep itself current; the flights need the frames at their own moment, not the root
+/// re-rendering for every scroll to hold them.
+final class PreviewFrameStore {
+    var frames: [UUID: CGRect] = [:]
+    subscript(_ id: UUID) -> CGRect? { frames[id] }
+}
+
 /// The start's and close's flying preview, always in the stack: an empty, clear stand-in
 /// while nothing flies. It draws from `BootFlight.shared` — the Mac, the picture and the
 /// bounce the press-down fills — plus the root's flight flags, passed in: the model's
@@ -1046,7 +1063,7 @@ struct PageArrive: ViewModifier, Animatable {
 private struct BootZoomOverlay: View {
     @ObservedObject private var flight = BootFlight.shared
     let zoomOut: Bool
-    let previewFrames: [UUID: CGRect]
+    let frames: PreviewFrameStore
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
@@ -1063,7 +1080,7 @@ private struct BootZoomOverlay: View {
 
     @ViewBuilder private var previewCopy: some View {
         if let mac = flight.mac, let image = flight.image,
-           let source = previewFrames[mac.id] {
+           let source = frames[mac.id] {
             GeometryReader { geo in
                 let origin = geo.frame(in: .global).origin
                 // The hero picture's rectangle in this overlay's own space, wherever the
@@ -1080,7 +1097,13 @@ private struct BootZoomOverlay: View {
                 let innerWidth = start.width - 2 * band
                 let innerHeight = start.height - 2 * band
                 let innerCorner = max(PreviewBezel.corner(for: start.width) - band, 0)
-                let grow = max(screen.width / innerWidth, screen.height / innerHeight)
+                // The scale that covers the screen from the hero's own centre: the copy
+                // grows where the hero sits, never sliding to the screen's middle — a
+                // scrolled hero zooms from where it is, on the page and on the screen
+                // alike. The cover is the inner screen's own reach past both edges (the
+                // bezel outside it rides off with the frame), wherever the centre stands.
+                let grow = max(2 * max(start.midX, screen.width - start.midX) / max(innerWidth, 1),
+                               2 * max(start.midY, screen.height - start.midY) / max(innerHeight, 1))
                 ZStack {
                     Color.black
                     ZStack {
@@ -1131,10 +1154,13 @@ private struct BootZoomOverlay: View {
                 // of the give, a close's gives after the zoom has shrunk home. Scaled
                 // about the picture's centre, before it is placed.
                 .scaleEffect(flight.bounce)
-                .position(x: zoomOut ? screen.midX : start.midX,
-                          y: zoomOut ? screen.midY : start.midY)
-                // One motion, from the picture's place to the screen: the position, the
-                // scale and the corner all ride this one curve over 0.32 s.
+                // The copy's centre never moves: the zoom is a scale about the hero's own
+                // place, overflowing the screen wherever the hero sits relative to it. A
+                // centre that travelled to the screen's middle is what made a scrolled
+                // hero's zoom read as flying from the top of the page.
+                .position(x: start.midX, y: start.midY)
+                // One motion, from the picture's place to the screen: the scale and the
+                // corner ride this one curve over 0.32 s, about the hero's own centre.
                 // The picture's frame is fixed at its own size, so nothing re-lays itself
                 // out inside the zoom. Reduce Motion drops the run.
                 .animation(reduceMotion ? nil : DeskMotion.zoom, value: zoomOut)
@@ -1307,6 +1333,13 @@ private struct TabPill: View {
     /// The three tabs in the pill's order: the highlight is placed between them in this order.
     private var tabs: [RootView.Tab] { [.macs, .install, .settings] }
 
+    /// The width every iPhone pill takes, as the system tab bar's items are one width.
+    /// The first try measured the widest label and equalised to it, but a label's inner
+    /// width is only about 45 points, so the pills barely changed and still read as
+    /// circles; the native items are wider than any of the labels. 64 is that width —
+    /// every pill the same, the bar hugging the three of them.
+    private static let iPhonePillWidth: CGFloat = 64
+
     /// The finger's x as a fractional slot: 0 at the first pill's centre, 2 at the last's,
     /// so the highlight can sit between two of them while the finger is there.
     private func slotFraction(at x: CGFloat) -> CGFloat? {
@@ -1380,9 +1413,9 @@ private struct TabPill: View {
 
     /// One pill's label. On iPad it is the floating pill the Mac's pages have always had:
     /// the symbol beside the words, a 20-point row. On iPhone it follows the system's own
-    /// tab bar — icon above the words, a taller 40-point group, each pill as wide as its
-    /// label so the bar itself hugs its three items the way the native floating tab bar
-    /// does, its capsules concentric with the bar round them. A pointer over any pill
+    /// tab bar — icon above the words, a taller 40-point group, the three pills one equal
+    /// width (`iPhonePillWidth`) so the bar hugs its items the way the native floating tab
+    /// bar does, its capsules concentric with the bar round them. A pointer over any pill
     /// (chosen or not) lifts the whole label a step, and lets it back down as it leaves.
     @ViewBuilder private func pillLabel(_ t: RootView.Tab) -> some View {
         if Device.isPad {
@@ -1419,12 +1452,16 @@ private struct TabPill: View {
             .scaleEffect(hovered == t ? 1.12 : 1)
             .animation(reduceMotion ? nil : DeskMotion.press, value: hovered == t)
             .foregroundStyle(Desk.dim)
+            // One width for all three, as the system's tab bar lays its items out
+            // (`Self.iPhonePillWidth`), so a short label's pill no longer reads as a
+            // circle beside its wider neighbours.
+            .frame(width: Self.iPhonePillWidth)
             .padding(.horizontal, 16)
             .padding(.vertical, 8)
-            // Each pill hugs its label, so the bar is as wide as its three items and no
-            // more — the native tab bar's floating pill, not a rail across the window.
-            // The frame is still the pill's own: the highlight and the accent copy are
-            // measured from it, so a capsule stays concentric with the bar's.
+            // The bar is as wide as its three equal items — the native floating tab bar's
+            // shape, not a rail across the window. The frame is still the pill's own: the
+            // highlight and the accent copy are measured from it, so a capsule stays
+            // concentric with the bar's.
             .background {
                 GeometryReader { geo in
                     Color.clear.preference(key: TabPillFramesKey.self,
@@ -1534,35 +1571,27 @@ private struct TabPill: View {
         .background(alignment: .topLeading) {
             ZStack(alignment: .topLeading) {
                 if let drawn = slab {
-                    if #available(iOS 26.0, *), liquidGlass {
-                        // Liquid Glass on: the chosen pill takes the system's own glass, with no
-                        // custom fill behind it — its colour is left to iOS (`glassEffect`).
-                        Color.clear
-                            .glassEffect(.regular, in: Capsule())
-                            .frame(width: drawn.width, height: drawn.height)
-                            .offset(x: drawn.minX, y: drawn.minY)
-                            .animation(dragging ? nil : DeskMotion.gated(DeskMotion.panel, reduceMotion: reduceMotion),
-                                       value: slab)
-                    } else {
-                        Capsule()
-                            .fill((accentLight ?? Desk.accentLight).opacity(0.14))
-                            .frame(width: drawn.width, height: drawn.height)
-                            .offset(x: drawn.minX, y: drawn.minY)
-                            // Its colour rides the swap's blend: the blend arrives as the
-                            // flight's final colours in one shot — a body read, not an
-                            // animatable attribute — so without a run of its own the slab
-                            // snapped to the incoming accent at the tap while the Start
-                            // button was still travelling. The flight's own curve, gated
-                            // off while a finger is on the bar: there the slab answers the
-                            // hand alone, as the nil transaction above already insists.
-                            .animation(dragging ? nil : DeskMotion.gated(DeskMotion.switchFly, reduceMotion: reduceMotion),
-                                       value: accentLight)
-                            // Its place rides the hand while the hand is down, and lerps
-                            // home on the lift, on the panel spring — the same gate as the
-                            // colour's, and past the same nil transaction.
-                            .animation(dragging ? nil : DeskMotion.gated(DeskMotion.panel, reduceMotion: reduceMotion),
-                                       value: slab)
-                    }
+                    // The highlight is always the accent's own soft fill, never the
+                    // background's Liquid Glass: with that on, the bar takes the system glass
+                    // and the chosen pill is still marked by its colour alone.
+                    Capsule()
+                        .fill((accentLight ?? Desk.accentLight).opacity(0.14))
+                        .frame(width: drawn.width, height: drawn.height)
+                        .offset(x: drawn.minX, y: drawn.minY)
+                        // Its colour rides the swap's blend: the blend arrives as the
+                        // flight's final colours in one shot — a body read, not an
+                        // animatable attribute — so without a run of its own the slab
+                        // snapped to the incoming accent at the tap while the Start
+                        // button was still travelling. The flight's own curve, gated
+                        // off while a finger is on the bar: there the slab answers the
+                        // hand alone, as the nil transaction above already insists.
+                        .animation(dragging ? nil : DeskMotion.gated(DeskMotion.switchFly, reduceMotion: reduceMotion),
+                                   value: accentLight)
+                        // Its place rides the hand while the hand is down, and lerps
+                        // home on the lift, on the panel spring — the same gate as the
+                        // colour's, and past the same nil transaction.
+                        .animation(dragging ? nil : DeskMotion.gated(DeskMotion.panel, reduceMotion: reduceMotion),
+                                   value: slab)
                 }
             }
             .transaction { $0.animation = nil }

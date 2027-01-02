@@ -16,18 +16,26 @@
    The kernel anchor's rule generalizes: every mapping slides as one piece too. A block's anchor
    is the base of the contiguous mapped run it executes in, found by walking the page tables
    down from the block's page until the run ends (a hole, an unreadable page) or the dyld shared
-   cache header's magic shows (the shared cache's first page). The same build lays the same
-   mappings out the same way every boot, so va - anchor is the same value for the same block
-   every boot -- and for every process that maps the same binary, whatever slide each chose.
+   cache header's magic shows (the shared cache's first page). A page whose access flag xnu
+   cleared is mapped and readable, not the run's end, so an aged mapping stays one run and the
+   header page can still be reached. In the macOS shared region, whose cache pages fault in
+   lazily, an unpresent page is stepped over too: the descent walks down through the holes to the
+   dyld_v1 header (or the window's bottom) instead of ending a run at the first hole. The same
+   build lays the same mappings out the same way every boot, so va - anchor is the same value
+   for the same block every boot -- and for every process that maps the same binary, whatever
+   slide each chose.
    Plans recorded under it replay at the other boot's (or process's) addresses, moved by the
    difference of the two bases, exactly as the kernel's plans are.
 
    Discovery runs on the translating CPU's own thread, once per run per boot: the registry
-   answers for every block after that. A descent that hits its step cap publishes the range it
-   walked as one that has no anchor, so a mapping whose base is far above the block (or whose
-   neighbours abut it) costs the walk once and nothing after. A block that gets no anchor is
-   recorded by its raw VA, as before. The bytes' hash at replay is what keeps a plan recorded
-   under one mapping from being placed over another mapping's code, as it does for the kernel's.
+   answers for every block after that, through a per-thread cache of the pages' answers (the
+   extent, or that the page has none) in front of the registry. A descent that hits its step cap
+   publishes the range it walked as one that has no anchor, so a mapping whose base is far above
+   the block (or whose neighbours abut it) costs the walk once and nothing after. Once the 2048
+   extents are used no further descent is paid: a page not in any extent records raw and is
+   remembered as unanchored. A block that gets no anchor is recorded by its raw VA, as before. The
+   bytes' hash at replay is what keeps a plan recorded under one mapping from being placed over
+   another mapping's code, as it does for the kernel's.
 
    HV_ANCHORS=0 turns the whole thing off: user blocks record by their raw VA, as before. */
 

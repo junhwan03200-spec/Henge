@@ -29,6 +29,7 @@ enum {
     HV_OP_WFE,         /* waits for the exclusive monitor's word to change (or a request); the block carries on */
     HV_OP_COMPAT,      /* the verified account-compatibility instruction (machine.compat_apply) */
     HV_OP_GROUP,       /* a grouped access's whole-range TLB miss: fill, or leave plain once */
+    HV_OP_BARRIER,     /* DSB with deferred remote TLBI acknowledgements to wait for (hv_tlbi_sync_pending) */
 };
 
 #define HV_MAX_BLOCK_INSNS 128
@@ -46,6 +47,21 @@ int hv_translate_emit(HvMachine *m, HvBlock *b, const uint32_t *code, uint32_t a
 int hv_translate_emit_nogroup(HvMachine *m, HvBlock *b, const uint32_t *code, uint32_t avail);
 int hv_translate_place(HvMachine *m, HvBlock *b);
 uint32_t hv_translate_placed_seg(void);
+/* Whether the last placement's code is still valid where it was placed: a full flush has reset
+   the region, or the ring segment has been (or is being) taken back. The async page pass checks
+   this under the translation lock before publishing, since an eviction or flush can take the
+   segment away while the pass is still placing (core/translate.c). */
+int hv_translate_placed_stale(HvMachine *m);
+/* The last placement's cold part as a JIT word offset (~0: flat, none), read before the next
+   placement on this thread: the placed-code image's capture records it beside the block. */
+uint32_t hv_translate_placed_cold(void);
+/* Placement's helpers, for the placed-code image's restore (core/jit_image.c): an exit slot, the
+   host addend a cross-page exit chains with, and the shared chunk trampoline every chunk starts
+   with (its length in words beside it). */
+uint32_t hv_translate_take_slot(HvMachine *m);
+uint64_t hv_translate_cross_addend(HvMachine *m, uint32_t flags, uint64_t target);
+const uint32_t *hv_chunk_tramp(void);
+size_t hv_chunk_tramp_count(void);
 /* The page pre-decode pass ("compile locally"): after a user page's first block was placed, decode
    the page's other plausible block starts -- the page's own start, every branch target within the
    page, and the word after every call and indirect branch -- and record their plans without
@@ -71,7 +87,9 @@ int hv_translate_block_pins(HvMachine *m, uint64_t va, uint32_t flags);
 int hv_translate_placed_pinned(void);
 /* -- Page units (HV_UNIT). A user page's first translation translates the page's other block starts
    in the same pass (each a plain translation whose same-page exits to the unit's own starts are direct
-   links, patched when every block of the unit has been placed), and publishes them. Called from lookup()
+   links, patched when every block of the unit has been placed, to targets in the link's own JIT
+   segment only: a unit link has no slot to unchain it, so one across segments would outlive the
+   target's segment), and publishes them. Called from lookup()
    once the page just became code, with the block it just placed. Returns 0 when the pass ran, -1 when
    it did not (already attempted for this generation and flags, or no page bytes). */
 int hv_translate_unit_try(HvCpu *cpu, uint64_t page_va, uint64_t page_pa, uint32_t flags, uint64_t gen, HvBlock *first);
